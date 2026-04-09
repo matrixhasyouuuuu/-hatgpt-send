@@ -26,8 +26,14 @@ done
 cat >/dev/null || true
 if [[ -n "${out:-}" ]]; then
   printf '%s\n' 'CHILD_BROWSER_USED: yes ; REASON: slot-test ; EVIDENCE: https://chatgpt.com/c/abcd-1234' >"$out"
+  printf '%s\n' 'CHILD_FILES_TOUCHED: none' >>"$out"
+  printf '%s\n' 'CHILD_OVERLAP: none' >>"$out"
+  printf '%s\n' 'CHILD_CHECKS: none' >>"$out"
   printf '%s\n' 'CHILD_RESULT: slot-test done' >>"$out"
 fi
+printf '%s\n' 'CHILD_FILES_TOUCHED: none'
+printf '%s\n' 'CHILD_OVERLAP: none'
+printf '%s\n' 'CHILD_CHECKS: none'
 printf '%s\n' 'CHILD_RESULT: slot-test done'
 exit 0
 EOF

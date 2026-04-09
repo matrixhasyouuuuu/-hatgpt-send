@@ -16,8 +16,8 @@ TIMEOUT_SEC="${POOL_TIMEOUT_SEC:-900}"
 FAIL_FAST_AFTER="${POOL_FAIL_FAST_AFTER:-0}"   # 0 = disabled
 RETRY_MAX="${POOL_RETRY_MAX:-1}"               # retries for failed tasks
 LAUNCHER="${POOL_LAUNCHER:-direct}"
-BROWSER_POLICY="${POOL_BROWSER_POLICY:-required}"  # required|optional|disabled
-OPEN_BROWSER="${POOL_OPEN_BROWSER:-1}"
+BROWSER_POLICY="${POOL_BROWSER_POLICY:-disabled}"  # required|optional|disabled
+OPEN_BROWSER="${POOL_OPEN_BROWSER:-0}"
 INIT_SPECIALIST_CHAT="${POOL_INIT_SPECIALIST_CHAT:-0}"
 CODEX_BIN="${POOL_CODEX_BIN:-codex}"
 LOG_DIR=""
@@ -95,7 +95,7 @@ Options:
   --fail-fast-after N              stop launching new agents after N failures (0 disables)
   --retry-max N                    retries per failed task (default: 1)
   --launcher MODE                  auto|window|direct (default: direct)
-  --browser-policy MODE            required|optional|disabled (default: required)
+  --browser-policy MODE            required|optional|disabled (default: disabled)
   --open-browser / --no-open-browser
   --init-specialist-chat / --no-init-specialist-chat
   --codex-bin PATH                 (default: codex)
@@ -283,8 +283,8 @@ if [[ -n "$CHAT_POOL_FILE" ]]; then
   mapfile -t CHAT_POOL < <(sed -e 's/\r$//' "$CHAT_POOL_FILE" | sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d')
 fi
 
-if [[ "$MODE" == "live" ]] && (( CONCURRENCY > 1 )) && (( ${#CHAT_POOL[@]} == 0 )); then
-  echo "live mode with concurrency>1 requires --chat-pool-file" >&2
+if [[ "$MODE" == "live" ]] && (( CONCURRENCY > 1 )) && (( ${#CHAT_POOL[@]} == 0 )) && [[ "$BROWSER_POLICY" != "disabled" ]]; then
+  echo "live mode with concurrency>1 requires --chat-pool-file when browser policy is not disabled" >&2
   exit 11
 fi
 if (( ${#CHAT_POOL[@]} > 0 )) && (( ${#CHAT_POOL[@]} < TOTAL_AGENTS )); then
@@ -1295,7 +1295,7 @@ run_fleet_gate() {
   elif [[ "$POOL_STRICT_CHAT_PROOF" == "0" ]]; then
     POOL_STRICT_CHAT_PROOF_EFFECTIVE=0
   else
-    if [[ "$MODE" == "live" ]] || [[ -n "$CHAT_POOL_FILE" ]]; then
+    if [[ "$BROWSER_POLICY" != "disabled" ]] && { [[ "$MODE" == "live" ]] || [[ -n "$CHAT_POOL_FILE" ]]; }; then
       POOL_STRICT_CHAT_PROOF_EFFECTIVE=1
     else
       POOL_STRICT_CHAT_PROOF_EFFECTIVE=0

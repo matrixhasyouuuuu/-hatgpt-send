@@ -17,7 +17,17 @@ printf '%s\n' "11111" >"$d1/r1.pid"
 printf '%s\n' "0" >"$d1/r1.exit"
 printf '%s\n' "CHILD_RESULT: A1_ARCH_DONE" >"$d1/r1.last.txt"
 cat >"$d1/child_result.json" <<'JSON'
-{"status":"OK","exit_code":0}
+{
+  "status": "OK",
+  "exit_code": 0,
+  "child_sandbox_mode": "read-only",
+  "child_files_touched": "none",
+  "child_overlap": "none",
+  "child_checks": "none",
+  "child_report_missing_fields": [],
+  "read_only_policy_violation": false,
+  "read_only_policy_note": "passed"
+}
 JSON
 
 # Child #2 starts as running and completes later.
@@ -46,7 +56,17 @@ mon_pid=$!
 sleep 2
 printf '%s\n' "CHILD_RESULT: A2_SEC_DONE" >"$d2/r2.last.txt"
 cat >"$d2/child_result.json" <<'JSON'
-{"status":"OK","exit_code":0}
+{
+  "status": "OK",
+  "exit_code": 0,
+  "child_sandbox_mode": "workspace-write",
+  "child_files_touched": "src/app.ts",
+  "child_overlap": "none",
+  "child_checks": "unit",
+  "child_report_missing_fields": [],
+  "read_only_policy_violation": false,
+  "read_only_policy_note": "not_applicable"
+}
 JSON
 printf '%s\n' "0" >"$d2/r2.exit"
 
@@ -71,8 +91,16 @@ assert obj["failed"] == 0, obj
 assert obj["done_ok"] == 2, obj
 assert obj["done_fail"] == 0, obj
 assert obj["orphaned"] == 0, obj
+assert obj["read_only_policy_violation_total"] == 0, obj
+assert obj["child_report_missing_total"] == 0, obj
 states = {row["run_id"]: row["state_class"] for row in obj["agents"]}
 assert states == {"r1": "DONE_OK", "r2": "DONE_OK"}, states
+rows = {row["run_id"]: row for row in obj["agents"]}
+assert rows["r1"]["result_child_sandbox_mode"] == "read-only", rows
+assert rows["r1"]["result_child_files_touched"] == "none", rows
+assert rows["r2"]["result_child_sandbox_mode"] == "workspace-write", rows
+assert rows["r2"]["result_child_files_touched"] == "src/app.ts", rows
+assert rows["r2"]["result_child_checks"] == "unit", rows
 PY
 
 echo "OK"

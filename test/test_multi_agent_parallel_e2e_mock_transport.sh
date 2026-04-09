@@ -26,8 +26,14 @@ done
 cat >/dev/null || true
 sleep 0.15
 if [[ -n "${out:-}" ]]; then
-  printf '%s\n' 'CHILD_RESULT: parallel mock transport done' >"$out"
+  printf '%s\n' 'CHILD_FILES_TOUCHED: none' >"$out"
+  printf '%s\n' 'CHILD_OVERLAP: none' >>"$out"
+  printf '%s\n' 'CHILD_CHECKS: none' >>"$out"
+  printf '%s\n' 'CHILD_RESULT: parallel mock transport done' >>"$out"
 fi
+printf '%s\n' 'CHILD_FILES_TOUCHED: none'
+printf '%s\n' 'CHILD_OVERLAP: none'
+printf '%s\n' 'CHILD_CHECKS: none'
 printf '%s\n' 'CHILD_RESULT: parallel mock transport done'
 exit 0
 EOF
@@ -49,7 +55,10 @@ launch_child() {
     --log-dir "$log_dir" \
     --cdp-port 9333 \
     --codex-bin "$fake_codex" \
-    --chatgpt-send-path "$CHATGPT_SEND_BIN" 2>&1
+    --chatgpt-send-path "$CHATGPT_SEND_BIN" \
+    --browser-optional \
+    --open-browser \
+    --init-specialist-chat 2>&1
 }
 
 out1="$(launch_child 1)"

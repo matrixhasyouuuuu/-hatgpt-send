@@ -6,6 +6,12 @@ This guide is for another CLI/AI agent that wants to control `chatgpt_send` safe
 
 Use ChatGPT Web as a visible “Specialist” while your agent stays in the terminal and avoids duplicate sends, wrong-tab sends, and stale-UI decisions.
 
+Important default for this repository:
+
+- coordinator + local child-agents is the primary mode;
+- browser/Specialist is optional and should be enabled only on explicit request;
+- default child launch policy is non-browser (`--browser-disabled --no-open-browser --no-init-specialist-chat`).
+
 ## Coordinator + Swarm workflow (this team's preferred mode)
 
 In this repository, a strong pattern is:
@@ -25,6 +31,35 @@ The coordinator is the "mechanism" that decides:
 
 This is a **soft swarm** approach (shared context + coordination), not hard code partitioning.
 There are no hard-coded routing/locking rules in this workflow: the coordinator agent is expected to think and choose the next child task adaptively from the current errors/results.
+
+For daily coordinator work, start with the swarm facade instead of raw logs:
+
+```bash
+./bin/swarm recent
+./bin/swarm recent --state running,done_fail,orphaned
+./bin/swarm show active-child
+./bin/swarm peek latest-child --source auto --lines 80
+```
+
+`active-child` is intended to mean a currently running child, not merely the latest non-successful run.
+
+## Coordinator operating protocol (daily default)
+
+Treat the following as the hard default for substantive coordinator work:
+
+1. If the task is substantive (more than a tiny preflight, needs implementation plus verification/review, or splits into parallel slices), use swarm by default.
+2. Start with at least 3 child agents. This is a floor for substantive coordinator work, not a ceiling.
+3. Launch child runs without `--wait` by default. Keep the coordinator free to monitor and reroute via `./bin/swarm ...`. Use `--wait` only for an intentionally blocking single-child check or focused debugging.
+4. Write every child prompt as a micro-task with an exact deliverable, required checks, forbidden scope, stop condition, and the swarm snapshot/overlap rule.
+5. Judge health by freshness, not impatience. A slow but active child is healthy when `alive` is true and `status/log/last` or `p_age` / `ACTIVITY_AGE` remain fresh.
+6. Escalate only when the run is `stale`, `orphaned`, or `no-signal`.
+
+Daily coordinator runbook:
+
+1. `./bin/swarm recent --state running,done_fail,orphaned`
+2. Split the substantive task into at least three micro-tasks.
+3. Launch the child runs without `--wait`.
+4. Use `show`, `peek --source auto`, and `watch --until-done` to reconcile progress and decide whether another wave is needed.
 
 ## Use the UX facade (not low-level scripts)
 
@@ -114,11 +149,17 @@ When using `bin/spawn_second_agent`, pass swarm context so children can coordina
 - `--agent-name <name>`
 - `--team-goal "<shared goal>"`
 - `--peer "<agent-x: what they are doing>"` (repeatable)
+- `--swarm-context-required`
+- `--task "<micro-task with deliverable/checks/forbidden scope/stop condition>"`
 
 The child prompt should communicate:
 
 - shared goal
 - this child's exact task
+- exact deliverable
+- required checks
+- forbidden scope
+- stop condition
 - who else is doing what
 - rule: if overlap is detected, do not blindly duplicate; switch to validation/integration/fixups and report overlap
 
@@ -136,6 +177,31 @@ For coordinator-friendly aggregation, require child outputs to include:
 - `CHILD_OVERLAP: ...`
 - `CHILD_CHECKS: ...`
 - `CHILD_RESULT: ...`
+
+### Daily micro-task template
+
+Copy and fill this block into `--task` for each child run:
+
+```text
+Role: <short child role>
+Task: <exact slice of the shared goal>
+Deliverable: <artifact/result the child must return>
+Checks: <commands, assertions, or evidence to run before claiming completion>
+Forbidden scope: <what this child must not edit/decide/touch>
+Stop condition: <when to stop and hand back>
+Swarm snapshot:
+Team goal: <shared goal>
+Phase: <current phase>
+Team size: N=<count>
+This child: <id + name>
+Peers: <peer-1: role>; <peer-2: role>; <peer-3: role>
+Overlap rule: If overlap is detected, switch to validation/integration, avoid blind duplication, and report it.
+Reporting contract:
+CHILD_FILES_TOUCHED: ...
+CHILD_OVERLAP: ...
+CHILD_CHECKS: ...
+CHILD_RESULT: ...
+```
 
 ## Important semantics
 

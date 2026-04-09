@@ -1016,8 +1016,13 @@ assistant_hash = (data.get("assistant_tail_hash") or "").strip()
 if not assistant_hash:
     raise SystemExit(0)
 assistant_len = int(data.get("assistant_tail_len") or 0)
-summary = norm(data.get("assistant_preview") or data.get("assistant_text") or "")[:220]
 messages = data.get("messages") or []
+assistant_text = (data.get("assistant_text") or "").strip()
+if not assistant_text:
+    for m in messages:
+        if (m.get("role") or "").strip() == "assistant":
+            assistant_text = (m.get("text") or "").strip()
+summary = norm(data.get("assistant_preview") or assistant_text or "")[:220]
 last_user_sig = (data.get("last_user_sig") or "").strip()
 last_assistant_sig = (data.get("last_assistant_sig") or "").strip()
 last_user_text_sig = (data.get("last_user_text_sig") or "").strip()
@@ -1038,7 +1043,6 @@ if not last_user_text_sig:
         if user_norm:
             last_user_text_sig = hashlib.sha256(user_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] + ":" + str(len(user_norm))
 if not assistant_text_sig:
-    assistant_text = (data.get("assistant_text") or "").strip()
     if assistant_text:
         import hashlib
         assistant_norm = norm(assistant_text)
@@ -1053,6 +1057,7 @@ obj = {
     "last_user_sig": last_user_sig,
     "last_user_text_sig": last_user_text_sig,
     "last_assistant_sig": last_assistant_sig,
+    "assistant_text": assistant_text,
     "assistant_text_sig": assistant_text_sig,
     "total_messages": int(data.get("total_messages") or data.get("total") or len(messages)),
     "ui_state": (data.get("ui_state") or "").strip(),

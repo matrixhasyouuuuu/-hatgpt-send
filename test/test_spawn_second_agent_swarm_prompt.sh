@@ -54,6 +54,7 @@ echo "$out" | rg -q '^AGENT_ID=agent-2$'
 echo "$out" | rg -q '^AGENT_NAME=Борис$'
 echo "$out" | rg -q '^TEAM_GOAL=Ускорить правки через рой child-агентов под контролем координатора$'
 echo "$out" | rg -q '^TEAM_PEERS_COUNT=2$'
+echo "$out" | rg -q '^CHILD_SANDBOX_MODE=workspace-write$'
 echo "$out" | rg -q '^CHILD_STATUS=0$'
 echo "$out" | rg -q '^CHILD_RESULT=CHILD_RESULT: swarm prompt test OK$'
 
@@ -62,11 +63,16 @@ run_id="$(echo "$out" | sed -n 's/^RUN_ID=//p' | head -n 1)"
 prompt_file="$run_dir/$run_id.prompt.txt"
 [[ -f "$prompt_file" ]]
 
-rg -q 'Child identity: agent-2 \(Борис\)' "$prompt_file"
+rg -q 'Child identity \(display\): Борис \[agent-2\]' "$prompt_file"
 rg -q 'Team goal \(shared\): Ускорить правки через рой child-агентов под контролем координатора' "$prompt_file"
+rg -q 'Team size now \(N\): 3 \(ты \+ 2 peer-агентов\)' "$prompt_file"
+rg -q 'Child sandbox mode: workspace-write' "$prompt_file"
 rg -q 'Peer assignments \(swarm context\):' "$prompt_file"
 rg -q 'agent-1 \(Маша\): делает патч в send pipeline' "$prompt_file"
 rg -q 'agent-3 \(Игорь\): гоняет тесты и проверяет регрессии' "$prompt_file"
+rg -q 'Пояснение простыми словами' "$prompt_file"
+rg -q 'Что такое "снимок роя"' "$prompt_file"
+rg -q 'Что такое "размер роя N"' "$prompt_file"
 rg -q 'Работайте как "рой"' "$prompt_file"
 rg -q '^   - CHILD_FILES_TOUCHED:' "$prompt_file"
 rg -q '^   - CHILD_OVERLAP:' "$prompt_file"

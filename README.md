@@ -1,5 +1,7 @@
 # chatgpt-send
 
+Internal project note: in the multi-agent workflow around this repo, browser/Specialist handoff is optional and should be enabled only when the user explicitly asks for web-backed execution. The default child-agent mode is local non-browser execution.
+
 A tiny CLI bridge: send a prompt to ChatGPT **in your browser** and get the final assistant reply back in your terminal.
 
 No API keys. Uses your ChatGPT Web login.
@@ -236,7 +238,7 @@ Behavior:
 <details>
 <summary><strong>Spawn second Codex agent (optional)</strong></summary>
 
-You can launch a child Codex agent. By default it uses the same Specialist browser/profile/cookies as the main agent:
+You can launch a child Codex agent. By default it runs in local non-browser mode; Specialist/browser handoff is explicit:
 
 ```bash
 ./bin/spawn_second_agent \
@@ -244,26 +246,33 @@ You can launch a child Codex agent. By default it uses the same Specialist brows
   --task "Investigate and fix X" \
   --iterations 3 \
   --launcher window \
-  --browser-required \
-  --skip-git-repo-check \
-  --wait
+  --skip-git-repo-check
 ```
 
 Behavior:
-- Default mode: shared browser profile/cookies + CDP 9222, with per-child state/chat metadata.
+- Default mode: local non-browser child run (`--browser-disabled --no-open-browser --no-init-specialist-chat`).
+- For substantive coordinator work, the hard default is swarm-first: launch at least 3 child runs, keep the coordinator in no-wait mode, and monitor through `./bin/swarm ...`.
+- Give every child a micro-task, not a vague topic: `Deliverable`, `Checks`, `Forbidden scope`, `Stop condition`, plus shared swarm context.
+- If web/Specialist help is explicitly needed, enable browser policy per child.
+- Shared browser mode uses the main profile/cookies + CDP 9222, with per-child state/chat metadata.
 - Optional isolated mode: add `--isolated-browser` (separate root/port).
 - Browser policy is explicit per child:
 - `--browser-required` forces child to use Specialist/browser and report evidence.
 - `--browser-optional` lets child decide.
 - `--browser-disabled` forbids Specialist/browser for that child.
+- Child sandbox is explicit per run:
+- `--child-sandbox workspace-write` (default, normal execution with edits).
+- `--child-sandbox read-only` or shortcut `--read-only-task` (analysis-safe mode without file edits; strict check: child must report `CHILD_FILES_TOUCHED: none`).
 - `--skip-git-repo-check` avoids startup failure when child project is outside trusted git repo.
 - Opens child Specialist browser only when policy allows and `--open-browser` is active.
 - Runs child `codex exec` and returns `CHILD_RESULT=...` in `--wait` mode.
-- In no-wait mode, starts background auto-monitor by default and prints:
-- `AUTO_MONITOR=1`, `MONITOR_LOG_FILE=...`, `MONITOR_PID_FILE=...`.
+- In `--wait` mode launcher also prints parsed child report fields: `CHILD_FILES_TOUCHED`, `CHILD_OVERLAP`, `CHILD_CHECKS`.
+- In `--wait` mode auto-monitor now stays enabled by default too: spawn prints `WAIT_PROGRESS ...` heartbeats to `stderr`, keeps `MONITOR_STATUS_JSON_FILE=...` available during the wait and fails early on orphaned child runs instead of silently hanging until the full timeout.
+- In both wait and no-wait modes, starts background auto-monitor by default and prints:
+- `AUTO_MONITOR=1`, `MONITOR_LOG_FILE=...`, `MONITOR_PID_FILE=...`, `MONITOR_STATUS_JSON_FILE=...`.
 - Disable with `--no-auto-monitor`.
 
-Run several child agents (parallel example):
+Run several child agents (parallel example; for real swarm, give each run the same `--team-goal`, explicit `--peer` context, and a micro-task in `--task`):
 
 ```bash
 ./bin/spawn_second_agent --project-path /abs/project/a --task "Task A" --iterations 5 --launcher window
@@ -271,7 +280,47 @@ Run several child agents (parallel example):
 ./bin/spawn_second_agent --project-path /abs/project/c --task "Task C" --iterations 5 --launcher window
 ```
 
-Each command prints `RUN_ID`, `LOG_FILE`, `LAST_FILE`, `EXIT_FILE` and auto-monitor metadata. You can rely on monitor logs instead of manual polling.
+Each command prints `RUN_ID`, `LOG_FILE`, `LAST_FILE`, `EXIT_FILE` and auto-monitor metadata. `MONITOR_STATUS_JSON_FILE` is a machine-readable snapshot you can poll instead of parsing logs. Per-run `child_result.json` now also contains parsed child report fields (`child_files_touched`, `child_overlap`, `child_checks`) plus read-only policy diagnostics.
+
+For a single child run, quick status is now available via:
+
+```bash
+./scripts/child_status.sh --run-dir /abs/path/to/child_run
+./scripts/child_status.sh --status-json /abs/path/to/child_run/child-xxx.monitor.status.json --json
+```
+
+This prints normalized state (`running`, `done_ok`, `done_fail`, `orphaned`, `pending`), PID/aliveness, exit/result codes and the latest tails from status/last files.
+A slow but active child is normal; treat `stale`, `orphaned`, or missing fresh signal as the actual escalation cases.
+
+Coordinator facade (recommended daily entrypoint):
+
+```bash
+./bin/swarm recent
+./bin/swarm recent --state running
+./bin/swarm show latest
+./bin/swarm show active-child
+./bin/swarm show pool-20260307-123000-4242
+./bin/swarm show child-20260307-123015-4242
+./bin/swarm peek latest-child --source auto --lines 80
+./bin/swarm peek pool-20260307-123000-4242 --agent #2 --source monitor-log --lines 80
+./bin/swarm peek pool-20260307-123000-4242 --agent 3 --source last --lines 80
+./bin/swarm watch pool-20260307-123000-4242 --until-done
+```
+
+What `bin/swarm` gives you:
+- one place to discover recent pool runs and standalone child runs;
+- normalized run state (`running`, `done_ok`, `done_fail`, `orphaned`);
+- state filtering in discovery: `recent --state running`, `recent --state done_fail`, etc.;
+- `active-child` resolves only to a currently running child; if there is no live child, it fails fast instead of silently returning a stale orphaned run;
+- activity-aware hashes and tails, so progress is still visible even when `last.txt` is empty and only `status/log` is moving;
+- explicit progress-age / stale markers (`p_age=...`, `ACTIVITY_STALE=...`) so the coordinator can spot "alive but not moving" runs quickly;
+- slow-but-fresh activity remains distinguishable from genuinely stuck/no-signal runs;
+- natural shortcuts: `latest`, `latest-child`, `latest-pool`, `active`, `active-child`, `active-pool`;
+- safe pool-agent targeting: `show` prints `row=N`, and `peek --agent #N` picks that exact row without ambiguity even if `agent_id` repeats;
+- quick `peek` into `last/log/status/result-json` artifacts, including a specific agent inside a pool;
+- smarter `peek --source auto`, which follows the current activity source instead of blindly opening an empty `last.txt`;
+- a simple `watch` mode for live coordinator monitoring, with `changed=` and `stale=` markers in the header; `watch --until-done` stops on terminal states including `orphaned`.
+- The daily copy-paste child task template lives in `docs/AI_AGENT_INTEGRATION.md`.
 
 When you launch several child agents under one run root, monitor the whole fleet and get a final summary automatically:
 
@@ -282,7 +331,7 @@ When you launch several child agents under one run root, monitor the whole fleet
   --summary-json /abs/path/to/pool_run/fleet.summary.json
 ```
 
-Monitor writes atomic snapshots (`fleet.summary.json` + `fleet.summary.csv`) with per-agent classes (`RUNNING`, `STUCK`, `DONE_OK`, `DONE_FAIL`, `ORPHANED`) and uses single-instance lock/pid files.
+Monitor writes atomic snapshots (`fleet.summary.json` + `fleet.summary.csv`) with per-agent classes (`RUNNING`, `STUCK`, `DONE_OK`, `DONE_FAIL`, `ORPHANED`), parsed child report fields (`result_child_files_touched`, `result_child_overlap`, `result_child_checks`) and read-only diagnostics, and uses single-instance lock/pid files.
 
 `scripts/agent_pool_run.sh` can also run this monitor automatically (with watchdog restart + strict end-of-run gate). The pool output includes:
 - `POOL_FLEET_MONITOR_LOG`, `POOL_FLEET_SUMMARY_JSON`, `POOL_FLEET_EVENTS_JSONL`, `POOL_FLEET_HEARTBEAT_FILE`

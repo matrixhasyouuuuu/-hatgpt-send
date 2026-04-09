@@ -67,7 +67,9 @@ def h(s: str) -> str:
     return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()
 
 if args.fetch_last:
-    assistant_text = f"specialist checkpoint {tag}"
+    assistant_text = " ".join(
+        [f"specialist checkpoint {tag}:"] + [f"{tag}-{i:03d}" for i in range(80)]
+    )
     payload = {
         "url": args.chatgpt_url or "",
         "stop_visible": False,
@@ -79,7 +81,7 @@ if args.fetch_last:
         "assistant_text": assistant_text,
         "assistant_tail_hash": h(assistant_text),
         "assistant_tail_len": len(assistant_text),
-        "assistant_preview": assistant_text,
+        "assistant_preview": assistant_text[:220],
         "user_tail_hash": h(args.prompt or ""),
         "checkpoint_id": "SPC-2099-01-01T00:00:00Z-" + h(assistant_text)[:8],
         "ts": "2099-01-01T00:00:00Z",
@@ -111,6 +113,50 @@ export PATH="$fake_bin:$PATH"
 export CHATGPT_SEND_ROOT="$root"
 export CHATGPT_SEND_CDP_PORT="9222"
 
+assert_checkpoint_matches() {
+  local checkpoint_json="$1"
+  local tag="$2"
+  python3 - "$checkpoint_json" "$tag" <<'PY'
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+checkpoint_path = pathlib.Path(sys.argv[1])
+tag = sys.argv[2]
+obj = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+assistant = " ".join([f"specialist checkpoint {tag}:"] + [f"{tag}-{i:03d}" for i in range(80)])
+assistant_norm = re.sub(r"\s+", " ", assistant.strip())
+assistant_sig = hashlib.sha256(assistant_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] + ":" + str(len(assistant_norm))
+
+assert obj.get("assistant_text") == assistant, obj
+assert obj.get("summary") == assistant[:220], obj
+assert obj.get("assistant_tail_hash"), obj
+assert obj.get("assistant_text_sig") == assistant_sig, obj
+PY
+}
+
+assert_status_checkpoint_matches() {
+  local status_json="$1"
+  local tag="$2"
+  python3 - "$status_json" "$tag" <<'PY'
+import json
+import pathlib
+import sys
+
+status_path = pathlib.Path(sys.argv[1])
+tag = sys.argv[2]
+obj = json.loads(status_path.read_text(encoding="utf-8"))
+checkpoint = obj.get("checkpoint") or {}
+assistant = " ".join([f"specialist checkpoint {tag}:"] + [f"{tag}-{i:03d}" for i in range(80)])
+
+assert obj.get("schema_version") == "status.v1", obj
+assert checkpoint.get("assistant_text") == assistant, checkpoint
+assert checkpoint.get("summary") == assistant[:220], checkpoint
+PY
+}
+
 export FAKE_FETCH_TAG="A"
 out1="$("$SCRIPT" --chatgpt-url "https://chatgpt.com/c/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" --prompt "checkpoint prompt A" 2>&1)"
 echo "$out1" | rg -q -- 'FETCH_LAST done'
@@ -122,6 +168,9 @@ print(obj.get("assistant_tail_hash",""))
 PY
 )"
 [[ -n "${hash1:-}" ]]
+assert_checkpoint_matches "$root/state/last_specialist_checkpoint.json" "A"
+"$SCRIPT" --status --json >"$tmp/status-a.json"
+assert_status_checkpoint_matches "$tmp/status-a.json" "A"
 
 ack_out="$("$SCRIPT" --chatgpt-url "https://chatgpt.com/c/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" --ack 2>&1)"
 echo "$ack_out" | rg -q -- 'ACK_WRITE'
@@ -138,5 +187,8 @@ PY
 )"
 [[ -n "${hash2:-}" ]]
 [[ "$hash1" != "$hash2" ]]
+assert_checkpoint_matches "$root/state/last_specialist_checkpoint.json" "B"
+"$SCRIPT" --status --json >"$tmp/status-b.json"
+assert_status_checkpoint_matches "$tmp/status-b.json" "B"
 
 echo "OK"

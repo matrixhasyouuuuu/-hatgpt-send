@@ -1,0 +1,1608 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_POOLS_ROOT = ROOT / "state" / "runs"
+DEFAULT_CHILD_ROOT = Path("/tmp/chatgpt-send-child")
+DEFAULT_STALE_SEC = 60
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def read_json(path: Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def tail_lines(path: Path, n: int) -> List[str]:
+    text = read_text(path)
+    if not text:
+        return []
+    lines = text.splitlines()
+    return lines[-max(1, n) :]
+
+
+def short_text(text: str, limit: int = 120) -> str:
+    text = " ".join((text or "").replace("\r", " ").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "..."
+
+
+def tail_hash(text: str) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return "none"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def fmt_rel_age(ts: Optional[int]) -> str:
+    if ts is None:
+        return "?"
+    try:
+        ts_i = int(ts)
+    except Exception:
+        return "?"
+    if ts_i <= 0:
+        return "?"
+    delta = max(0, int(time.time()) - ts_i)
+    if delta < 60:
+        return f"{delta}s"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    return f"{delta // 86400}d"
+
+
+def path_mtime(path: Path) -> Optional[int]:
+    try:
+        return int(path.stat().st_mtime)
+    except Exception:
+        return None
+
+
+def sane_epoch(value: Any) -> Optional[int]:
+    try:
+        epoch = int(value)
+    except Exception:
+        return None
+    if epoch <= 0:
+        return None
+    if epoch > int(time.time()) + 300:
+        return None
+    return epoch
+
+
+def as_path(value: Any) -> Optional[Path]:
+    if value in (None, ""):
+        return None
+    try:
+        return Path(str(value))
+    except Exception:
+        return None
+
+
+def last_line(path: Optional[Path]) -> str:
+    if not path or not path.is_file():
+        return ""
+    lines = tail_lines(path, 1)
+    return lines[-1] if lines else ""
+
+
+def log_commentary_tail(path: Optional[Path]) -> str:
+    if not path or not path.is_file():
+        return ""
+    lines = read_text(path).splitlines()
+    if not lines:
+        return ""
+
+    def clean_block(block_lines: List[str]) -> str:
+        cleaned: List[str] = []
+        for raw in block_lines:
+            line = raw.strip()
+            if not line:
+                continue
+            if line in {"exec", "user", "assistant"}:
+                break
+            if line.startswith("/bin/bash -lc") or line.startswith("Chunk ID:") or line.startswith("Wall time:"):
+                break
+            if line.startswith("Process exited with code") or line.startswith("Original token count:"):
+                break
+            if line.startswith("Output:") or line.startswith("Total output lines:") or line.startswith("Plan update"):
+                break
+            cleaned.append(line)
+        return " ".join(cleaned)
+
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].strip() != "codex":
+            continue
+        block = clean_block(lines[idx + 1 :])
+        if block:
+            return block
+
+    if len(lines) > 3:
+        return ""
+
+    for raw in reversed(lines):
+        line = raw.strip()
+        if not line or line in {"codex", "exec", "user", "assistant"}:
+            continue
+        if line.startswith("/bin/bash -lc") or line.startswith("Chunk ID:") or line.startswith("Wall time:"):
+            continue
+        if line.startswith("Process exited with code") or line.startswith("Original token count:"):
+            continue
+        if line.startswith("Output:") or line.startswith("Total output lines:") or line.startswith("Plan update"):
+            continue
+        return line
+    return ""
+
+
+def activity_source_priority(source: str) -> int:
+    return {
+        "last": 0,
+        "status": 1,
+        "log": 2,
+        "monitor": 3,
+    }.get(str(source or ""), 99)
+
+
+def choose_activity(candidates: List[Dict[str, Any]]) -> Tuple[str, str, str, Optional[int]]:
+    best: Optional[Dict[str, Any]] = None
+    best_epoch: Optional[int] = None
+    best_priority = 10**9
+    for candidate in candidates:
+        text = str(candidate.get("text") or "")
+        if not text.strip():
+            continue
+        source = str(candidate.get("source") or "")
+        epoch = candidate.get("epoch")
+        try:
+            epoch = int(epoch) if epoch is not None else None
+        except Exception:
+            epoch = None
+        priority = activity_source_priority(source)
+        if best is None:
+            best = {"source": source, "text": text}
+            best_epoch = epoch
+            best_priority = priority
+            continue
+        if epoch is not None:
+            if best_epoch is None or epoch > best_epoch or (epoch == best_epoch and priority < best_priority):
+                best = {"source": source, "text": text}
+                best_epoch = epoch
+                best_priority = priority
+            continue
+        if best_epoch is None and priority < best_priority:
+            best = {"source": source, "text": text}
+            best_priority = priority
+    if best is None:
+        return "none", "", "none", None
+    return str(best["source"]), str(best["text"]), tail_hash(str(best["text"])), best_epoch
+
+
+def find_first(path: Path, pattern: str, exclude_suffixes: Tuple[str, ...] = ()) -> Optional[Path]:
+    matches = sorted(path.glob(pattern))
+    if exclude_suffixes:
+        matches = [match for match in matches if not any(match.name.endswith(suffix) for suffix in exclude_suffixes)]
+    return matches[0] if matches else None
+
+
+def preferred_child_log(run_dir: Path, run_id: str, explicit: Optional[Path] = None) -> Path:
+    if explicit and explicit.is_file():
+        return explicit
+    preferred = run_dir / f"{run_id}.log"
+    if preferred.is_file():
+        return preferred
+    return find_first(run_dir, "*.log", exclude_suffixes=(".monitor.log",)) or preferred
+
+
+def preferred_monitor_log(run_dir: Path, run_id: str, explicit: Optional[Path] = None) -> Path:
+    if explicit and explicit.is_file():
+        return explicit
+    preferred = run_dir / f"{run_id}.monitor.log"
+    if preferred.is_file():
+        return preferred
+    return find_first(run_dir, "*.monitor.log") or preferred
+
+
+def monitor_activity_tail(*parts: str) -> str:
+    cleaned = [str(part).strip() for part in parts if str(part).strip()]
+    return " ".join(cleaned)
+
+
+def sort_pool_agents(agents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(
+        agents,
+        key=lambda a: (
+            {"RUNNING": 0, "STUCK": 1, "ORPHANED": 2, "DONE_FAIL": 3, "DONE_OK": 4}.get(str(a.get("state_class") or "").upper(), 9),
+            a.get("age_sec") if isinstance(a.get("age_sec"), int) else 10**9,
+            str(a.get("agent_id") or ""),
+            str(a.get("run_id") or ""),
+        ),
+    )
+
+
+def agent_monitor_log_path(agent: Dict[str, Any]) -> str:
+    explicit = as_path(agent.get("monitor_log"))
+    if explicit:
+        return str(explicit)
+    run_dir = as_path(agent.get("run_dir"))
+    run_id = str(agent.get("run_id") or "")
+    if run_dir and run_id:
+        return str(run_dir / f"{run_id}.monitor.log")
+    log_file = as_path(agent.get("log_file"))
+    if log_file and run_id:
+        return str(log_file.parent / f"{run_id}.monitor.log")
+    return ""
+
+
+def render_report_value(state: str, value: Any) -> str:
+    if value not in (None, ""):
+        return str(value)
+    return "pending" if state not in {"done_ok", "done_fail"} else "none"
+
+TERMINAL_STATES = {"done_ok", "done_fail"}
+
+
+def normalize_token(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def has_text(*parts: Any) -> bool:
+    return any(str(part or "").strip() for part in parts)
+
+
+def coerce_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if value in (None, ""):
+        return None
+    token = normalize_token(value)
+    if token in {"1", "true", "yes"}:
+        return True
+    if token in {"0", "false", "no"}:
+        return False
+    return None
+
+
+def probe_pid_alive(pid_value: Any) -> Optional[bool]:
+    try:
+        pid_int = int(pid_value)
+    except Exception:
+        return None
+    if pid_int <= 0:
+        return None
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def classify_terminal_state(exit_code: Any, result_exit: Any, result_status: Any) -> Tuple[Optional[str], str]:
+    if result_status not in (None, ""):
+        return ("done_ok" if str(result_status) == "OK" else "done_fail"), "result_status"
+    if result_exit not in (None, ""):
+        if isinstance(result_exit, int) or str(result_exit).lstrip("-").isdigit():
+            terminal_exit = int(result_exit)
+            return ("done_ok" if terminal_exit == 0 else "done_fail"), "result_exit"
+        return "done_fail", "result_exit"
+    if exit_code not in (None, ""):
+        if isinstance(exit_code, int) or str(exit_code).lstrip("-").isdigit():
+            terminal_exit = int(exit_code)
+            return ("done_ok" if terminal_exit == 0 else "done_fail"), "exit_code"
+        return "done_fail", "exit_code"
+    return None, ""
+
+
+def monitor_implies_running(state: str, event: str, reason: str, alive: Optional[bool]) -> bool:
+    state_norm = normalize_token(state)
+    event_norm = normalize_token(event)
+    reason_norm = normalize_token(reason)
+    if alive is False:
+        return False
+    if alive is True:
+        return True
+    if state_norm in {"running", "starting"}:
+        return True
+    if reason_norm == "pid_alive":
+        return True
+    return event_norm in {"heartbeat", "status", "start"} and "pid_not_alive" not in reason_norm
+
+
+def monitor_implies_orphaned(state: str, event: str, reason: str) -> bool:
+    state_norm = normalize_token(state)
+    event_norm = normalize_token(event)
+    reason_norm = normalize_token(reason)
+    return state_norm == "orphaned" or event_norm == "pid_not_alive" or "pid_not_alive" in reason_norm
+
+
+def classify_state(
+    monitor_state: str,
+    event: str,
+    reason: str,
+    pid: Any,
+    alive: Optional[bool],
+    exit_code: Any,
+    result_exit: Any,
+    result_status: Any,
+    has_artifacts: bool,
+) -> Tuple[str, str]:
+    terminal_state, precedence_source = classify_terminal_state(exit_code, result_exit, result_status)
+    if terminal_state:
+        return terminal_state, precedence_source
+    if pid not in (None, ""):
+        if alive is True:
+            return "running", "pid"
+        return "orphaned", "pid"
+    if monitor_implies_running(monitor_state, event, reason, alive):
+        return "running", "monitor"
+    if monitor_implies_orphaned(monitor_state, event, reason):
+        return "orphaned", "monitor"
+    monitor_state_norm = normalize_token(monitor_state)
+    if monitor_state_norm:
+        return monitor_state_norm, "monitor"
+    if has_artifacts:
+        return "pending", "stale_artifacts"
+    return "pending", "none"
+
+
+def classify_hint_and_action(
+    state: str,
+    precedence_source: str,
+    has_result_artifacts: bool,
+    has_report_artifacts: bool,
+    live_stale: bool,
+    progress_stale: bool,
+    activity_stale_flag: bool,
+) -> Tuple[str, str]:
+    if state in TERMINAL_STATES:
+        return "done", "inspect_result" if has_result_artifacts else "inspect_report"
+    if state == "orphaned":
+        return "orphaned", "inspect_orphan"
+    if state == "running":
+        if precedence_source == "pid":
+            if progress_stale:
+                return "slow_active", "wait_slow_active"
+            return "active", "continue"
+        if precedence_source == "monitor":
+            if not live_stale and progress_stale:
+                return "slow_active", "wait_slow_active"
+            if live_stale and progress_stale:
+                return "stuck", "inspect_report" if has_report_artifacts else "relaunch_narrower_task"
+            return "active", "continue"
+        if precedence_source == "stale_artifacts" or activity_stale_flag:
+            return "stuck", "inspect_report" if has_report_artifacts else "relaunch_narrower_task"
+        return "active", "continue"
+    if state == "starting":
+        return ("active", "continue") if not live_stale else ("stuck", "inspect_report")
+    if state in {"pending", "unknown", "timeout"}:
+        if precedence_source == "stale_artifacts" or activity_stale_flag:
+            return "stuck", "inspect_report" if has_report_artifacts else "relaunch_narrower_task"
+        return "pending", "continue"
+    return "stuck", "inspect_report" if has_report_artifacts else "relaunch_narrower_task"
+
+def activity_stale(state: str, activity_epoch: Optional[int], stale_sec: int) -> bool:
+    if state not in {"running", "pending", "unknown", "orphaned"}:
+        return False
+    if activity_epoch is None:
+        return True
+    return max(0, int(time.time()) - int(activity_epoch)) >= max(1, stale_sec)
+
+
+def rel_age_from_epoch(ts: Optional[int]) -> str:
+    return fmt_rel_age(ts) if ts is not None else "?"
+
+
+def parse_state_filters(values: Optional[List[str]]) -> List[str]:
+    out: List[str] = []
+    for raw in values or []:
+        for item in str(raw).split(","):
+            state = item.strip()
+            if state:
+                out.append(state)
+    return out
+
+
+def rec_signatures(rec: Dict[str, Any]) -> Dict[str, Tuple[str, str, str]]:
+    if rec["kind"] == "child":
+        return {
+            rec["run_id"]: (
+                str(rec.get("state") or ""),
+                str(rec.get("activity_hash") or "none"),
+                f"{rec.get('event') or ''}|{rec.get('reason') or ''}",
+            )
+        }
+    out: Dict[str, Tuple[str, str, str]] = {}
+    for agent in rec.get("agents", []):
+        key = str(agent.get("key") or agent.get("run_id") or agent.get("agent_id") or "")
+        out[key] = (
+            str(agent.get("state_class") or ""),
+            str(agent.get("activity_hash") or "none"),
+            str(agent.get("reason") or ""),
+        )
+    return out
+
+
+def changed_count(prev: Dict[str, Tuple[str, str, str]], current: Dict[str, Tuple[str, str, str]]) -> int:
+    count = 0
+    for key, cur_val in current.items():
+        if prev.get(key) != cur_val:
+            count += 1
+    for key in prev:
+        if key not in current:
+            count += 1
+    return count
+
+
+def discover_pool_runs(root: Path) -> List[Path]:
+    if not root.is_dir():
+        return []
+    out = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
+        if child.is_dir() and (child / "fleet.summary.json").is_file():
+            out.append(child)
+    return out
+
+
+def discover_child_runs(root: Path) -> List[Path]:
+    if not root.is_dir():
+        return []
+    out = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
+        if not child.is_dir():
+            continue
+        if child.name.startswith("child-") and (
+            list(child.glob("*.monitor.status.json")) or (child / "child_result.json").is_file()
+        ):
+            out.append(child)
+    return out
+
+def load_child_run(run_dir: Path) -> Dict[str, Any]:
+    monitor_path = find_first(run_dir, "*.monitor.status.json")
+    monitor = read_json(monitor_path) if monitor_path else {}
+    paths = monitor.get("paths") if isinstance(monitor.get("paths"), dict) else {}
+
+    status_file = as_path(paths.get("status_file")) or find_first(run_dir, "*.status.log")
+    exit_file = as_path(paths.get("exit_file")) or find_first(run_dir, "*.exit")
+    pid_file = as_path(paths.get("pid_file")) or find_first(run_dir, "*.pid")
+    last_file = as_path(paths.get("last_file")) or find_first(run_dir, "*.last.txt")
+    result_json = as_path(paths.get("result_json")) or (run_dir / "child_result.json")
+    run_id = str(monitor.get("run_id") or "")
+    if not run_id:
+        run_id = run_dir.name
+
+    child_log_file = preferred_child_log(run_dir, run_id, as_path(paths.get("log_file")))
+    monitor_log_file = preferred_monitor_log(run_dir, run_id, as_path(paths.get("monitor_log")))
+
+    pid = monitor.get("pid")
+    if pid is None and pid_file and pid_file.is_file():
+        raw = read_text(pid_file).strip()
+        pid = int(raw) if raw.isdigit() else (raw or None)
+
+    exit_code = monitor.get("exit_code")
+    if exit_code is None and exit_file and exit_file.is_file():
+        raw = read_text(exit_file).strip()
+        exit_code = int(raw) if raw and raw.lstrip("-").isdigit() else (raw or None)
+
+    payload_alive = coerce_bool(monitor.get("alive")) if "alive" in monitor else None
+    pid_alive = probe_pid_alive(pid)
+    alive = pid_alive if pid_alive is not None else payload_alive
+
+    status_tail = str(monitor.get("status_tail") or "")
+    if not status_tail and status_file and status_file.is_file():
+        lines = tail_lines(status_file, 1)
+        status_tail = lines[-1] if lines else ""
+
+    last_tail = str(monitor.get("last_tail") or "")
+    if not last_tail and last_file and last_file.is_file():
+        lines = tail_lines(last_file, 1)
+        last_tail = lines[-1] if lines else ""
+
+    result = read_json(result_json) if result_json and result_json.is_file() else {}
+    result_status = monitor.get("result_status")
+    if not result_status:
+        result_status = result.get("status")
+    result_exit = monitor.get("result_exit")
+    if result_exit in (None, ""):
+        result_exit = result.get("exit_code")
+    usage_limit_retry_hint = str(result.get("usage_limit_retry_hint") or "")
+    if not usage_limit_retry_hint and child_log_file and child_log_file.is_file():
+        for line in reversed(read_text(child_log_file).splitlines()):
+            match = re.search(r"retry_hint=(.+?) original_exit=", line)
+            if match:
+                usage_limit_retry_hint = match.group(1).strip()
+                break
+
+    log_tail = last_line(child_log_file)
+    commentary_tail = log_commentary_tail(child_log_file)
+    monitor_tail = last_line(monitor_log_file)
+    state, precedence_source = classify_state(
+        monitor_state=str(monitor.get("state") or ""),
+        event=str(monitor.get("event") or ""),
+        reason=str(monitor.get("reason") or ""),
+        pid=pid,
+        alive=alive,
+        exit_code=exit_code,
+        result_exit=result_exit,
+        result_status=result_status,
+        has_artifacts=has_text(status_tail, last_tail, log_tail),
+    )
+    monitor_updated_epoch = sane_epoch(monitor.get("updated_at_epoch"))
+    monitor_epoch = max(
+        [
+            x
+            for x in [
+                path_mtime(monitor_log_file) if monitor_log_file else None,
+                path_mtime(monitor_path) if monitor_path else None,
+                monitor_updated_epoch,
+            ]
+            if x is not None
+        ],
+        default=None,
+    )
+    if not monitor_tail:
+        monitor_tail = monitor_activity_tail(
+            f"event={monitor.get('event')}" if monitor.get("event") else "",
+            f"reason={monitor.get('reason')}" if monitor.get("reason") else "",
+        )
+    progress_log_text = commentary_tail or log_tail
+    progress_log_epoch = path_mtime(child_log_file) if child_log_file else None
+    if commentary_tail and commentary_tail != log_tail:
+        progress_log_epoch = None
+    progress_candidates: List[Dict[str, Any]] = [
+        {"source": "last", "text": last_tail, "epoch": path_mtime(last_file) if last_file else None},
+        {"source": "status", "text": status_tail, "epoch": path_mtime(status_file) if status_file else None},
+        {"source": "log", "text": progress_log_text, "epoch": progress_log_epoch},
+    ]
+    progress_source, progress_tail, progress_hash, progress_epoch = choose_activity(progress_candidates)
+    live_source, live_tail, live_hash, live_epoch = choose_activity(
+        [{"source": "monitor", "text": monitor_tail, "epoch": monitor_epoch}]
+    )
+    if live_source == "none":
+        live_source, live_tail, live_hash, live_epoch = choose_activity(progress_candidates)
+    activity_candidates: List[Dict[str, Any]] = [
+        {"source": "last", "text": last_tail, "epoch": path_mtime(last_file) if last_file else None},
+        {"source": "status", "text": status_tail, "epoch": path_mtime(status_file) if status_file else None},
+        {"source": "log", "text": log_tail, "epoch": path_mtime(child_log_file) if child_log_file else None},
+    ]
+    if state in {"running", "pending", "unknown", "orphaned"}:
+        activity_candidates.append({"source": "monitor", "text": monitor_tail, "epoch": monitor_epoch})
+    activity_source, activity_tail, activity_hash, activity_epoch = choose_activity(activity_candidates)
+    live_stale = activity_stale(state, live_epoch, 60)
+    progress_stale = activity_stale(state, progress_epoch, 60)
+    activity_stale_flag = activity_stale(state, activity_epoch, 60)
+    state_hint, next_action = classify_hint_and_action(
+        state=state,
+        precedence_source=precedence_source,
+        has_result_artifacts=bool(result) or result_status not in (None, "") or result_exit not in (None, ""),
+        has_report_artifacts=has_text(status_tail, last_tail, log_tail, commentary_tail, monitor_tail),
+        live_stale=live_stale,
+        progress_stale=progress_stale,
+        activity_stale_flag=activity_stale_flag,
+    )
+
+    updated_epoch = sane_epoch(monitor.get("updated_at_epoch"))
+    if updated_epoch is None:
+        updated_epoch = max(
+            [
+                x
+                for x in [
+                    path_mtime(monitor_path) if monitor_path else None,
+                    path_mtime(status_file) if status_file else None,
+                    path_mtime(last_file) if last_file else None,
+                    path_mtime(result_json) if result_json else None,
+                    path_mtime(child_log_file) if child_log_file else None,
+                    path_mtime(monitor_log_file) if monitor_log_file else None,
+                    monitor_updated_epoch,
+                ]
+                if x is not None
+            ],
+            default=None,
+        )
+
+    child_result_line = ""
+    if last_file and last_file.is_file():
+        for line in reversed(read_text(last_file).splitlines()):
+            if line.startswith("CHILD_RESULT:"):
+                child_result_line = line.split(":", 1)[1].strip()
+                break
+    if not child_result_line:
+        if result_status == "E_CHILD_USAGE_LIMIT":
+            child_result_line = "blocked: usage limit"
+        else:
+            child_result_line = last_tail
+
+    return {
+        "kind": "child",
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "state": state,
+        "event": str(monitor.get("event") or ""),
+        "reason": str(monitor.get("reason") or ""),
+        "precedence_source": precedence_source,
+        "state_hint": state_hint,
+        "next_action": next_action,
+        "alive": alive,
+        "pid": pid,
+        "exit_code": exit_code,
+        "result_status": result_status,
+        "result_exit": result_exit,
+        "status_tail": status_tail,
+        "last_tail": last_tail,
+        "log_tail": log_tail,
+        "commentary_tail": commentary_tail,
+        "status_tail_hash": tail_hash(status_tail),
+        "last_tail_hash": tail_hash(last_tail),
+        "live_source": live_source,
+        "live_tail": live_tail,
+        "live_hash": live_hash,
+        "live_epoch": live_epoch,
+        "progress_source": progress_source,
+        "progress_tail": progress_tail,
+        "progress_hash": progress_hash,
+        "progress_epoch": progress_epoch,
+        "activity_source": activity_source,
+        "activity_tail": activity_tail,
+        "activity_hash": activity_hash,
+        "activity_epoch": activity_epoch,
+        "child_result_line": child_result_line,
+        "usage_limit_retry_hint": usage_limit_retry_hint,
+        "updated_epoch": int(updated_epoch) if updated_epoch is not None else None,
+        "paths": {
+            "monitor_status_json": str(monitor_path) if monitor_path else "",
+            "status_file": str(status_file) if status_file else "",
+            "exit_file": str(exit_file) if exit_file else "",
+            "pid_file": str(pid_file) if pid_file else "",
+            "last_file": str(last_file) if last_file else "",
+            "result_json": str(result_json) if result_json else "",
+            "log_file": str(child_log_file) if child_log_file else "",
+            "monitor_log": str(monitor_log_file) if monitor_log_file else "",
+        },
+        "result": result,
+    }
+
+
+def pool_state(summary: Dict[str, Any]) -> str:
+    running = int(summary.get("running") or 0)
+    pending = int(summary.get("pending") or 0)
+    failed = int(summary.get("failed") or 0)
+    total = int(summary.get("total") or 0)
+    done_ok = int(summary.get("done_ok") or 0)
+    if running > 0 or pending > 0:
+        return "running"
+    if failed > 0:
+        return "done_fail"
+    if total > 0 and done_ok == total:
+        return "done_ok"
+    return "unknown"
+
+
+def load_pool_run(run_dir: Path) -> Dict[str, Any]:
+    summary_path = run_dir / "fleet.summary.json"
+    summary = read_json(summary_path)
+    agents = list(summary.get("agents") or [])
+    for agent in agents:
+        last_tail = str(agent.get("last_tail") or "")
+        status_file = as_path(agent.get("status_file"))
+        log_file = as_path(agent.get("log_file"))
+        monitor_log = as_path(agent.get("monitor_log")) or as_path(agent_monitor_log_path(agent))
+        status_tail = str(agent.get("status_tail") or "") or last_line(status_file)
+        log_tail = last_line(log_file)
+        commentary_tail = log_commentary_tail(log_file)
+        fallback_epoch = sane_epoch(agent.get("last_update_epoch"))
+        monitor_tail = last_line(monitor_log)
+        if not monitor_tail:
+            monitor_tail = monitor_activity_tail(
+                f"class={agent.get('state_class')}" if agent.get("state_class") else "",
+                f"reason={agent.get('reason')}" if agent.get("reason") else "",
+            )
+        progress_log_text = commentary_tail or log_tail
+        progress_log_epoch = path_mtime(log_file) if log_file else None
+        if commentary_tail and commentary_tail != log_tail:
+            progress_log_epoch = None
+        progress_candidates: List[Dict[str, Any]] = [
+            {"source": "last", "text": last_tail, "epoch": path_mtime(as_path(agent.get("last_file")))},
+            {"source": "status", "text": status_tail, "epoch": path_mtime(status_file) if status_file else None},
+            {"source": "log", "text": progress_log_text, "epoch": progress_log_epoch},
+        ]
+        progress_source, progress_tail, progress_hash, progress_epoch = choose_activity(progress_candidates)
+        live_source, live_tail, live_hash, live_epoch = choose_activity(
+            [
+                {
+                    "source": "monitor",
+                    "text": monitor_tail,
+                    "epoch": max(
+                        [x for x in [path_mtime(monitor_log) if monitor_log else None, fallback_epoch] if x is not None],
+                        default=None,
+                    ),
+                }
+            ]
+        )
+        if live_source == "none":
+            live_source, live_tail, live_hash, live_epoch = choose_activity(progress_candidates)
+        activity_candidates: List[Dict[str, Any]] = [
+            {"source": "last", "text": last_tail, "epoch": path_mtime(as_path(agent.get("last_file")))},
+            {"source": "status", "text": status_tail, "epoch": path_mtime(status_file) if status_file else None},
+            {"source": "log", "text": log_tail, "epoch": path_mtime(log_file) if log_file else None},
+        ]
+        state_class = str(agent.get("state_class") or "").upper()
+        if state_class in {"RUNNING", "STUCK", "ORPHANED", "UNKNOWN"} or str(agent.get("state") or "").lower() in {"running", "pending", "orphaned", "unknown"}:
+            activity_candidates.append(
+                {
+                    "source": "monitor",
+                    "text": monitor_tail,
+                    "epoch": max(
+                        [x for x in [path_mtime(monitor_log) if monitor_log else None, fallback_epoch] if x is not None],
+                        default=None,
+                    ),
+                }
+            )
+        activity_source, activity_tail, activity_hash, activity_epoch = choose_activity(activity_candidates)
+        if activity_epoch is None and fallback_epoch and fallback_epoch > 0:
+            activity_epoch = fallback_epoch
+        agent["last_tail_hash"] = tail_hash(last_tail)
+        agent["status_tail"] = status_tail
+        agent["log_tail"] = log_tail
+        agent["commentary_tail"] = commentary_tail
+        agent["live_source"] = live_source
+        agent["live_tail"] = live_tail
+        agent["live_hash"] = live_hash
+        agent["live_epoch"] = live_epoch
+        agent["progress_source"] = progress_source
+        agent["progress_tail"] = progress_tail
+        agent["progress_hash"] = progress_hash
+        agent["progress_epoch"] = progress_epoch
+        agent["activity_source"] = activity_source
+        agent["activity_tail"] = activity_tail
+        agent["activity_hash"] = activity_hash
+        agent["activity_epoch"] = activity_epoch
+        agent["monitor_log"] = str(monitor_log) if monitor_log else agent_monitor_log_path(agent)
+        age = agent.get("age_sec")
+        try:
+            age_i = int(age)
+        except Exception:
+            age_i = None
+        agent["age_sec"] = age_i
+    updated_epoch = path_mtime(summary_path)
+    return {
+        "kind": "pool",
+        "run_id": run_dir.name,
+        "run_dir": str(run_dir),
+        "state": pool_state(summary),
+        "updated_epoch": updated_epoch,
+        "summary_path": str(summary_path),
+        "summary": summary,
+        "agents": agents,
+    }
+
+
+def resolve_run(target: str, pools_root: Path, child_root: Path) -> Dict[str, Any]:
+    if not target:
+        raise SystemExit("run target is required")
+    alias_kind = {
+        "latest": "all",
+        "latest-child": "child",
+        "latest-pool": "pool",
+        "active": "all",
+        "active-child": "child",
+        "active-pool": "pool",
+    }
+    if target in alias_kind:
+        records = collect_records(pools_root, child_root, alias_kind[target])
+        if target.startswith("active"):
+            records = [rec for rec in records if rec.get("state") == "running"]
+        if not records:
+            raise SystemExit(f"run not found: {target}")
+        return records[0]
+    path = Path(target)
+    if path.is_dir():
+        if (path / "fleet.summary.json").is_file():
+            return load_pool_run(path)
+        return load_child_run(path)
+
+    pool_candidate = pools_root / target
+    if pool_candidate.is_dir() and (pool_candidate / "fleet.summary.json").is_file():
+        return load_pool_run(pool_candidate)
+
+    child_candidate = child_root / target
+    if child_candidate.is_dir():
+        return load_child_run(child_candidate)
+
+    for candidate in discover_pool_runs(pools_root):
+        if candidate.name == target:
+            return load_pool_run(candidate)
+    for candidate in discover_child_runs(child_root):
+        if candidate.name == target:
+            return load_child_run(candidate)
+
+    raise SystemExit(f"run not found: {target}")
+
+
+def collect_records(pools_root: Path, child_root: Path, kind: str) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    if kind in ("all", "pool"):
+        records.extend(load_pool_run(p) for p in discover_pool_runs(pools_root))
+    if kind in ("all", "child"):
+        records.extend(load_child_run(p) for p in discover_child_runs(child_root))
+    records.sort(key=lambda r: r.get("updated_epoch") or 0, reverse=True)
+    return records
+
+
+def render_recent(records: List[Dict[str, Any]], stale_sec: int) -> str:
+    lines = []
+    for rec in records:
+        age = fmt_rel_age(rec.get("updated_epoch"))
+        if rec["kind"] == "pool":
+            summary = rec["summary"]
+            stale_running = sum(
+                1 for agent in rec["agents"]
+                if activity_stale(
+                    "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+                    agent.get("activity_epoch"),
+                    stale_sec,
+                )
+            )
+            lines.append(
+                "POOL "
+                f"{rec['run_id']} state={rec['state']} total={summary.get('total', 0)} "
+                f"ok={summary.get('done_ok', 0)} fail={summary.get('failed', 0)} "
+                f"run={summary.get('running', 0)} pending={summary.get('pending', 0)} "
+                f"stale={stale_running} age={age} "
+                f"path={rec['run_dir']}"
+            )
+        else:
+            stale = 1 if activity_stale(rec["state"], rec.get("activity_epoch"), stale_sec) else 0
+            live_stale = 1 if activity_stale(rec["state"], rec.get("live_epoch"), stale_sec) else 0
+            progress_stale = 1 if activity_stale(rec["state"], rec.get("progress_epoch"), stale_sec) else 0
+            reason = short_text(str(rec.get("reason") or ""), 48)
+            reason_part = f" reason={reason}" if reason else ""
+            retry_hint = short_text(str(rec.get("usage_limit_retry_hint") or ""), 28)
+            retry_part = f" retry={retry_hint}" if str(rec.get("result_status") or "") == "E_CHILD_USAGE_LIMIT" and retry_hint else ""
+            note = short_text(str(rec.get("commentary_tail") or rec.get("progress_tail") or ""), 56)
+            note_part = f" note={note}" if note else ""
+            lines.append(
+                "CHILD "
+                f"{rec['run_id']} state={rec['state']} result={rec.get('result_status') or 'none'} "
+                f"alive={1 if rec.get('alive') else 0} age={age} "
+                f"p_age={rel_age_from_epoch(rec.get('activity_epoch'))} stale={stale} "
+                f"live_age={rel_age_from_epoch(rec.get('live_epoch'))} live_stale={live_stale} "
+                f"progress_age={rel_age_from_epoch(rec.get('progress_epoch'))} progress_stale={progress_stale} "
+                f"hash={rec.get('activity_hash')} src={rec.get('activity_source')}{reason_part}{retry_part} "
+                f"path={rec['run_dir']}{note_part}"
+            )
+    return "\n".join(lines)
+
+
+
+
+def render_pool(rec: Dict[str, Any], agent_limit: int, stale_sec: int, include_live_age: bool) -> str:
+    summary = rec["summary"]
+    stale_running = sum(
+        1 for agent in rec["agents"]
+        if activity_stale(
+            "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+            agent.get("activity_epoch"),
+            stale_sec,
+        )
+    )
+    lines = [
+        f"POOL_RUN={rec['run_id']}",
+        f"STATE={rec['state']}",
+        f"PATH={rec['run_dir']}",
+        (
+            f"SUMMARY total={summary.get('total', 0)} failed={summary.get('failed', summary.get('done_fail', 0))} "
+            f"done_ok={summary.get('done_ok', 0)} done_fail={summary.get('done_fail', 0)} running={summary.get('running', 0)} "
+            f"stuck={summary.get('stuck', 0)} orphaned={summary.get('orphaned', 0)} "
+            f"unknown={summary.get('unknown', 0)} child_report_missing_total={summary.get('child_report_missing_total', 0)} "
+            f"stale_running={stale_running}"
+        ),
+        "AGENTS:",
+    ]
+    agents = sort_pool_agents(rec["agents"])
+    for idx, agent in enumerate(agents[: max(1, agent_limit)], start=1):
+        stale = 1 if activity_stale(
+            "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+            agent.get("activity_epoch"),
+            stale_sec,
+        ) else 0
+        live_stale = 1 if activity_stale(
+            "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+            agent.get("live_epoch"),
+            stale_sec,
+        ) else 0
+        progress_stale = 1 if activity_stale(
+            "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+            agent.get("progress_epoch"),
+            stale_sec,
+        ) else 0
+        progress_age = rel_age_from_epoch(agent.get("activity_epoch")) if include_live_age else ("stale" if stale else "fresh")
+        lines.append(
+            f"  - row={idx} agent={agent.get('agent_id') or 'unknown'} run={agent.get('run_id') or 'none'} "
+            f"class={agent.get('state_class') or 'unknown'} result={agent.get('result_status') or 'none'} "
+            f"age={agent.get('age_sec') if agent.get('age_sec') is not None else '?'}s "
+            f"p_age={progress_age} stale={stale} "
+            f"live_age={rel_age_from_epoch(agent.get('live_epoch')) if include_live_age else ('stale' if live_stale else 'fresh')} live_stale={live_stale} "
+            f"progress_age={rel_age_from_epoch(agent.get('progress_epoch')) if include_live_age else ('stale' if progress_stale else 'fresh')} progress_stale={progress_stale} "
+            f"hash={agent.get('activity_hash')} src={agent.get('activity_source')} "
+            f"reason={short_text(str(agent.get('reason') or 'none'), 48)} "
+            f"last={short_text(str(agent.get('activity_tail') or ''), 140)} "
+            f"note={short_text(str(agent.get('commentary_tail') or agent.get('progress_tail') or ''), 80)}"
+        )
+    return "\n".join(lines)
+
+
+def render_child(rec: Dict[str, Any], stale_sec: int, include_live_age: bool) -> str:
+    result = rec["result"]
+    child_result = rec.get("child_result_line") or ("pending" if rec["state"] not in {"done_ok", "done_fail"} else "none")
+    stale = 1 if activity_stale(rec["state"], rec.get("activity_epoch"), stale_sec) else 0
+    live_stale = 1 if activity_stale(rec["state"], rec.get("live_epoch"), stale_sec) else 0
+    progress_stale = 1 if activity_stale(rec["state"], rec.get("progress_epoch"), stale_sec) else 0
+    progress_age = rel_age_from_epoch(rec.get("activity_epoch")) if include_live_age else ("stale" if stale else "fresh")
+    live_age = rel_age_from_epoch(rec.get("live_epoch")) if include_live_age else ("stale" if live_stale else "fresh")
+    structured_progress_age = rel_age_from_epoch(rec.get("progress_epoch")) if include_live_age else ("stale" if progress_stale else "fresh")
+    lines = [
+        f"CHILD_RUN={rec['run_id']}",
+        f"STATE={rec['state']}",
+        f"PRECEDENCE_SOURCE={rec.get('precedence_source') or 'none'}",
+        f"STATE_HINT={rec.get('state_hint') or 'none'}",
+        f"NEXT_ACTION={rec.get('next_action') or 'none'}",
+        f"EVENT={rec.get('event') or 'none'}",
+        f"REASON={short_text(rec.get('reason') or 'none', 180)}",
+        f"UPDATED_AGE={rel_age_from_epoch(rec.get('updated_epoch'))}",
+        f"PATH={rec['run_dir']}",
+        f"RESULT_STATUS={rec.get('result_status') or 'none'}",
+        f"USAGE_LIMIT_RETRY_HINT={rec.get('usage_limit_retry_hint') or 'none'}",
+        f"EXIT_CODE={rec.get('exit_code') if rec.get('exit_code') is not None else 'none'}",
+        f"ALIVE={1 if rec.get('alive') else 0}",
+        f"LIVE_SOURCE={rec.get('live_source')}",
+        f"LIVE_HASH={rec.get('live_hash')}",
+        f"LIVE_AGE={live_age}",
+        f"LIVE_STALE={live_stale}",
+        f"LIVE_TAIL={short_text(rec.get('live_tail') or '', 180)}",
+        f"PROGRESS_SOURCE={rec.get('progress_source')}",
+        f"PROGRESS_HASH={rec.get('progress_hash')}",
+        f"PROGRESS_AGE={structured_progress_age}",
+        f"PROGRESS_STALE={progress_stale}",
+        f"PROGRESS_TAIL={short_text(rec.get('progress_tail') or '', 180)}",
+        f"COMMENTARY_TAIL={short_text(rec.get('commentary_tail') or '', 180)}",
+        f"STATUS_HASH={rec.get('status_tail_hash')}",
+        f"LAST_HASH={rec.get('last_tail_hash')}",
+        f"ACTIVITY_SOURCE={rec.get('activity_source')}",
+        f"ACTIVITY_HASH={rec.get('activity_hash')}",
+        f"ACTIVITY_AGE={progress_age}",
+        f"ACTIVITY_STALE={stale}",
+        f"STATUS_TAIL={short_text(rec.get('status_tail') or '', 180)}",
+        f"LAST_TAIL={short_text(rec.get('last_tail') or '', 180)}",
+        f"ACTIVITY_TAIL={short_text(rec.get('activity_tail') or '', 180)}",
+        f"CHILD_RESULT={short_text(child_result, 180)}",
+        f"CHILD_FILES_TOUCHED={render_report_value(rec['state'], result.get('child_files_touched'))}",
+        f"CHILD_OVERLAP={render_report_value(rec['state'], result.get('child_overlap'))}",
+        f"CHILD_CHECKS={render_report_value(rec['state'], result.get('child_checks'))}",
+    ]
+    return "\n".join(lines)
+
+
+def truth_state_for_staleness(state: str) -> str:
+    return "running" if state == "stuck" else state
+
+
+def normalize_pool_agent_state(agent: Dict[str, Any]) -> str:
+    klass = str(agent.get("state_class") or "").upper()
+    mapped = {
+        "RUNNING": "running",
+        "STUCK": "stuck",
+        "ORPHANED": "orphaned",
+        "DONE_OK": "done_ok",
+        "DONE_FAIL": "done_fail",
+        "UNKNOWN": "unknown",
+    }.get(klass)
+    if mapped:
+        return mapped
+    raw = str(agent.get("state") or "").strip().lower()
+    return raw or "unknown"
+
+
+def parse_missing_fields(value: Any) -> List[str]:
+    if isinstance(value, list):
+        raw_values = value
+    else:
+        raw_values = str(value or "").split(",")
+    out: List[str] = []
+    for item in raw_values:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def truth_alive_flag(alive: Any, state: str) -> str:
+    if alive is True:
+        return "1"
+    if alive is False:
+        return "0"
+    if state in {"running", "stuck"}:
+        return "1"
+    if state in {"done_ok", "done_fail", "orphaned"}:
+        return "0"
+    return "?"
+
+
+def truth_alive_bool(alive: Any, state: str) -> bool:
+    if alive is True:
+        return True
+    if alive is False:
+        return False
+    return state in {"running", "stuck"}
+
+
+def truth_report_flag(value: Any, state: str) -> str:
+    text = str(value or "").strip()
+    if text:
+        if text.lower() == "none":
+            return "none"
+        return "set"
+    return "pending" if state not in {"done_ok", "done_fail", "orphaned"} else "missing"
+
+
+def truth_result_flag(state: str, result_status: Any) -> str:
+    status = str(result_status or "").strip()
+    if status == "OK":
+        return "ok"
+    if status == "E_CHILD_USAGE_LIMIT":
+        return "limit"
+    if status:
+        return "fail"
+    if state == "done_ok":
+        return "ok"
+    if state == "done_fail":
+        return "fail"
+    if state == "orphaned":
+        return "missing"
+    return "pending"
+
+
+def truth_hint(
+    state: str,
+    alive: Any,
+    activity_stale_flag: bool,
+    progress_stale_flag: bool,
+    result_status: Any,
+    missing_fields: List[str],
+) -> str:
+    if normalize_token(result_status) == "e_child_usage_limit":
+        return "retry-usage-limit"
+    if state == "done_warn":
+        return "report-incomplete"
+    if state == "orphaned":
+        return "inspect-or-relaunch"
+    if state == "done_fail":
+        return "inspect-failure"
+    if state == "done_ok":
+        return "integrate-result"
+    if state == "stuck":
+        return "inspect-stuck"
+    if truth_alive_bool(alive, state):
+        if not activity_stale_flag and progress_stale_flag:
+            return "slow-active"
+        if not activity_stale_flag:
+            return "watch-active"
+        return "stale-check"
+    if state in {"pending", "unknown"}:
+        return "check-startup"
+    return "inspect"
+
+
+def truth_partial_success(
+    state: str,
+    result_status: Any,
+    patch_value: Any,
+    checks_value: Any,
+    result_value: Any,
+) -> bool:
+    if state not in {"done_ok", "done_fail"}:
+        return False
+    if normalize_token(result_status) == "e_child_usage_limit":
+        return False
+    if has_text(patch_value, checks_value):
+        return True
+    result_text = str(result_value or "").strip()
+    if result_text.startswith("CHILD_RESULT:"):
+        return True
+    return bool(result_text)
+
+
+def truth_display_state(
+    state: str,
+    alive: Any,
+    missing_fields: List[str],
+    result_status: Any,
+    partial_success: bool,
+    activity_stale_flag: bool,
+    progress_stale_flag: bool,
+) -> str:
+    if state == "done_ok":
+        return "done_warn" if missing_fields else "done_ok"
+    if state == "done_fail":
+        if missing_fields and partial_success:
+            return "done_warn"
+        return "done_fail"
+    if state == "stuck":
+        return "stuck"
+    if state == "orphaned":
+        return "orphaned"
+    if truth_alive_bool(alive, state):
+        if activity_stale_flag and progress_stale_flag:
+            return "stuck"
+        return "running"
+    if state in {"pending", "unknown"}:
+        if activity_stale_flag or progress_stale_flag:
+            return "stuck"
+        return state
+    return state or "unknown"
+
+
+def pool_agent_precedence_source(agent: Dict[str, Any], state: str) -> str:
+    if str(agent.get("result_status") or "").strip():
+        return "result_status"
+    if agent.get("result_exit") not in (None, ""):
+        return "result_exit"
+    reason = normalize_token(agent.get("reason"))
+    if state in {"done_ok", "done_fail"} and "exit_file" in reason:
+        return "exit_file"
+    if state in {"running", "stuck", "orphaned"}:
+        if str(agent.get("activity_source") or "") == "monitor":
+            return "monitor"
+        if reason in {"pid_alive", "pid_not_alive_exit_missing"} or "pid_not_alive" in reason:
+            return "monitor"
+    return "state_class"
+
+
+def build_truth_row(
+    row_id: str,
+    row_name: str,
+    state: str,
+    precedence_source: str,
+    alive: Any,
+    activity_source: Any,
+    activity_epoch: Optional[int],
+    activity_tail: Any,
+    progress_epoch: Optional[int],
+    patch_value: Any,
+    checks_value: Any,
+    result_value: Any,
+    result_status: Any,
+    missing_fields: List[str],
+    stale_sec: int,
+) -> Dict[str, Any]:
+    activity_stale_flag = activity_stale(truth_state_for_staleness(state), activity_epoch, stale_sec)
+    progress_stale_flag = activity_stale(truth_state_for_staleness(state), progress_epoch, stale_sec)
+    partial_success = truth_partial_success(state, result_status, patch_value, checks_value, result_value)
+    display_state = truth_display_state(
+        state=state,
+        alive=alive,
+        missing_fields=missing_fields,
+        result_status=result_status,
+        partial_success=partial_success,
+        activity_stale_flag=activity_stale_flag,
+        progress_stale_flag=progress_stale_flag,
+    )
+    return {
+        "id": row_id or "unknown",
+        "name": row_name or row_id or "unknown",
+        "state": display_state or "unknown",
+        "basis": precedence_source or "summary",
+        "alive": truth_alive_flag(alive, state),
+        "activity_source": str(activity_source or "none"),
+        "activity_age": rel_age_from_epoch(activity_epoch),
+        "tail": short_text(str(activity_tail or ""), 96),
+        "patch": truth_report_flag(patch_value, state),
+        "test": truth_report_flag(checks_value, state),
+        "result": "partial" if display_state == "done_warn" and partial_success else truth_result_flag(display_state, result_status),
+        "next": truth_hint(display_state, alive, activity_stale_flag, progress_stale_flag, result_status, missing_fields),
+    }
+
+
+def truth_row_from_child(rec: Dict[str, Any], stale_sec: int) -> Dict[str, Any]:
+    result = rec["result"]
+    missing_fields = parse_missing_fields(result.get("child_report_missing_fields"))
+    return build_truth_row(
+        row_id=str(rec.get("run_id") or "unknown"),
+        row_name=str(rec.get("run_id") or "unknown"),
+        state=str(rec.get("state") or "unknown"),
+        precedence_source=str(rec.get("precedence_source") or "none"),
+        alive=rec.get("alive"),
+        activity_source=rec.get("activity_source"),
+        activity_epoch=rec.get("activity_epoch"),
+        activity_tail=rec.get("activity_tail") or rec.get("live_tail") or rec.get("progress_tail"),
+        progress_epoch=rec.get("progress_epoch"),
+        patch_value=result.get("child_files_touched"),
+        checks_value=result.get("child_checks"),
+        result_value=result.get("child_result") or rec.get("child_result_line"),
+        result_status=rec.get("result_status"),
+        missing_fields=missing_fields,
+        stale_sec=stale_sec,
+    )
+
+
+def truth_row_from_pool_agent(agent: Dict[str, Any], stale_sec: int) -> Dict[str, Any]:
+    state = normalize_pool_agent_state(agent)
+    missing_fields = parse_missing_fields(agent.get("result_child_report_missing_fields"))
+    return build_truth_row(
+        row_id=str(agent.get("agent_id") or agent.get("key") or agent.get("run_id") or "unknown"),
+        row_name=str(agent.get("run_id") or agent.get("key") or agent.get("agent_id") or "unknown"),
+        state=state,
+        precedence_source=pool_agent_precedence_source(agent, state),
+        alive=agent.get("alive"),
+        activity_source=agent.get("activity_source"),
+        activity_epoch=agent.get("activity_epoch"),
+        activity_tail=agent.get("activity_tail") or agent.get("live_tail") or agent.get("progress_tail"),
+        progress_epoch=agent.get("progress_epoch"),
+        patch_value=agent.get("result_child_files_touched"),
+        checks_value=agent.get("result_child_checks"),
+        result_value=agent.get("result_child_result") or agent.get("last_tail"),
+        result_status=agent.get("result_status"),
+        missing_fields=missing_fields,
+        stale_sec=stale_sec,
+    )
+
+
+def render_truth_row(idx: int, row: Dict[str, Any]) -> str:
+    return (
+        f"  - row={idx} id={row['id']} name={row['name']} state={row['state']} basis={row['basis']} alive={row['alive']} "
+        f"activity_src={row['activity_source']} activity_age={row['activity_age']} "
+        f"patch={row['patch']} test={row['test']} result={row['result']} next={row['next']} "
+        f"tail={row['tail'] or 'none'}"
+    )
+
+
+def truth_state_counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {key: 0 for key in ["running", "stuck", "done_ok", "done_warn", "done_fail", "orphaned", "unknown"]}
+    for row in rows:
+        state = str(row.get("state") or "unknown")
+        if state not in counts:
+            state = "unknown"
+        counts[state] += 1
+    counts["total"] = len(rows)
+    return counts
+
+
+def render_truth(rec: Dict[str, Any], stale_sec: int, agent_limit: int) -> str:
+    lines = [
+        f"TRUTH_RUN={rec['run_id']}",
+        f"KIND={rec['kind']}",
+        f"STATE={rec['state']}",
+    ]
+    if rec["kind"] == "pool":
+        summary = rec["summary"]
+        rows = [truth_row_from_pool_agent(agent, stale_sec) for agent in sort_pool_agents(rec["agents"])[: max(1, agent_limit)]]
+        counts = truth_state_counts(rows)
+        lines.append(
+            "SUMMARY "
+            f"total={counts.get('total', 0)} done_ok={counts.get('done_ok', 0)} "
+            f"done_warn={counts.get('done_warn', 0)} done_fail={counts.get('done_fail', 0)} "
+            f"running={counts.get('running', 0)} stuck={counts.get('stuck', 0)} "
+            f"orphaned={counts.get('orphaned', 0)} unknown={counts.get('unknown', 0)} "
+            f"child_report_missing_total={summary.get('child_report_missing_total', 0)}"
+        )
+        lines.append("CHILDREN:")
+        for idx, row in enumerate(rows, start=1):
+            lines.append(render_truth_row(idx, row))
+        return "\n".join(lines)
+
+    lines.append("CHILDREN:")
+    lines.append(render_truth_row(1, truth_row_from_child(rec, stale_sec)))
+    return "\n".join(lines)
+
+
+def select_agent(pool_rec: Dict[str, Any], selector: Optional[str]) -> Dict[str, Any]:
+    agents = sort_pool_agents(pool_rec["agents"])
+    if selector:
+        if selector.startswith("#"):
+            raw_index = selector[1:]
+            if not raw_index.isdigit():
+                raise SystemExit(f"invalid pool row selector: {selector}")
+            row_index = int(raw_index)
+            if row_index < 1 or row_index > len(agents):
+                raise SystemExit(f"pool row out of range: {selector}")
+            return agents[row_index - 1]
+        matches = [
+            agent for agent in agents
+            if selector in {str(agent.get("agent_id") or ""), str(agent.get("run_id") or ""), str(agent.get("key") or "")}
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            choices = ", ".join(
+                f"row={idx} run={agent.get('run_id') or 'none'}"
+                for idx, agent in enumerate(agents, start=1)
+                if selector in {str(agent.get('agent_id') or ''), str(agent.get('run_id') or ''), str(agent.get('key') or '')}
+            )
+            raise SystemExit(f"ambiguous agent selector in pool: {selector}; use run_id/key or #row ({choices})")
+        raise SystemExit(f"agent not found in pool: {selector}")
+    if len(agents) == 1:
+        return agents[0]
+    raise SystemExit("pool run has multiple agents; pass --agent")
+
+
+def pick_source_file(rec: Dict[str, Any], source: str, agent_selector: Optional[str]) -> Path:
+    def first_existing(candidates: List[Optional[str]]) -> Optional[Path]:
+        for candidate in candidates:
+            if not candidate:
+                continue
+            path = Path(str(candidate))
+            if path.is_file():
+                return path
+        return None
+
+    def auto_candidates(activity_source: str, last_file: Optional[str], status_file: Optional[str], log_file: Optional[str]) -> List[Optional[str]]:
+        if activity_source == "last":
+            return [last_file, status_file, log_file]
+        if activity_source == "status":
+            return [status_file, last_file, log_file]
+        if activity_source == "log":
+            return [log_file, last_file, status_file]
+        if activity_source == "monitor":
+            return []
+        return [last_file, status_file, log_file]
+
+    if rec["kind"] == "child":
+        paths = rec["paths"]
+        activity_source = rec.get("activity_source")
+        if source == "auto":
+            candidates: List[Optional[str]] = []
+            if rec.get("state") == "orphaned":
+                candidates.append(paths.get("monitor_log"))
+            if activity_source == "monitor":
+                candidates.extend([paths.get("monitor_log"), paths.get("monitor_status_json")])
+            candidates.extend(
+                auto_candidates(
+                    str(activity_source or ""),
+                    paths.get("last_file"),
+                    paths.get("status_file"),
+                    paths.get("log_file"),
+                )
+            )
+            candidates.extend([paths.get("monitor_log"), paths.get("result_json"), paths.get("monitor_status_json")])
+            chosen = first_existing(candidates)
+            if not chosen:
+                raise SystemExit("source file not found for child run: auto")
+            return chosen
+        mapping = {
+            "last": paths.get("last_file"),
+            "log": paths.get("log_file"),
+            "monitor-log": paths.get("monitor_log"),
+            "status": paths.get("status_file"),
+            "result-json": paths.get("result_json"),
+            "monitor-json": paths.get("monitor_status_json"),
+        }
+        chosen = mapping.get(source)
+        if not chosen:
+            raise SystemExit(f"source file not found for child run: {source}")
+        return Path(chosen)
+
+    agent = select_agent(rec, agent_selector)
+    activity_source = agent.get("activity_source")
+    if source == "auto":
+        candidates = []
+        if str(agent.get("state_class") or "").upper() == "ORPHANED":
+            candidates.append(agent.get("monitor_log"))
+        if activity_source == "monitor":
+            candidates.extend([agent.get("monitor_log"), rec.get("summary_path")])
+        candidates.extend(
+            auto_candidates(
+                str(activity_source or ""),
+                agent.get("last_file"),
+                agent.get("status_file"),
+                agent.get("log_file"),
+            )
+        )
+        candidates.extend([agent.get("monitor_log"), agent.get("result_json"), rec.get("summary_path")])
+        chosen = first_existing(candidates)
+        if not chosen:
+            raise SystemExit("source file not found for pool run: auto")
+        return chosen
+    mapping = {
+        "last": agent.get("last_file"),
+        "log": agent.get("log_file"),
+        "monitor-log": agent.get("monitor_log"),
+        "status": agent.get("status_file"),
+        "result-json": agent.get("result_json"),
+        "monitor-json": rec.get("summary_path"),
+    }
+    chosen = mapping.get(source)
+    if not chosen:
+        raise SystemExit(f"source file not found for pool run: {source}")
+    return Path(str(chosen))
+
+
+def cmd_recent(args: argparse.Namespace) -> int:
+    pools_root = Path(args.pools_root)
+    child_root = Path(args.child_root)
+    records = collect_records(pools_root, child_root, args.kind)
+    state_filters = set(parse_state_filters(args.state))
+    if state_filters:
+        records = [rec for rec in records if str(rec.get("state") or "") in state_filters]
+    records = records[: max(1, args.limit)]
+    if args.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+    else:
+        print(render_recent(records, args.stale_sec))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    rec = resolve_run(args.target, Path(args.pools_root), Path(args.child_root))
+    if args.json:
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+    else:
+        print(
+            render_pool(rec, args.agent_limit, args.stale_sec, True)
+            if rec["kind"] == "pool"
+            else render_child(rec, args.stale_sec, True)
+        )
+    return 0
+
+
+def cmd_truth(args: argparse.Namespace) -> int:
+    rec = resolve_run(args.target, Path(args.pools_root), Path(args.child_root))
+    print(render_truth(rec, args.stale_sec, args.agent_limit))
+    return 0
+
+
+def cmd_peek(args: argparse.Namespace) -> int:
+    rec = resolve_run(args.target, Path(args.pools_root), Path(args.child_root))
+    source_file = pick_source_file(rec, args.source, args.agent)
+    if not source_file.is_file():
+        raise SystemExit(f"file not found: {source_file}")
+    if args.full:
+        sys.stdout.write(read_text(source_file))
+        return 0
+    lines = tail_lines(source_file, args.lines)
+    if lines:
+        print("\n".join(lines))
+    return 0
+
+
+def render_watch(rec: Dict[str, Any], agent_limit: int, stale_sec: int, delta_changed: int) -> str:
+    if rec["kind"] == "pool":
+        stale_running = sum(
+            1 for agent in rec["agents"]
+            if activity_stale(
+                "running" if str(agent.get("state_class") or "").upper() == "RUNNING" else str(agent.get("state") or "").lower(),
+                agent.get("activity_epoch"),
+                stale_sec,
+            )
+        )
+    else:
+        stale_running = 1 if activity_stale(rec["state"], rec.get("activity_epoch"), stale_sec) else 0
+    header = (
+        f"SWARM_WATCH ts={time.strftime('%Y-%m-%dT%H:%M:%S%z')} kind={rec['kind']} "
+        f"id={rec['run_id']} state={rec['state']} changed={delta_changed} stale={stale_running}"
+    )
+    body = (
+        render_pool(rec, agent_limit, stale_sec, False)
+        if rec["kind"] == "pool"
+        else render_child(rec, stale_sec, False)
+    )
+    return header + "\n" + body
+
+
+def is_done(rec: Dict[str, Any]) -> bool:
+    return rec["state"] in {"done_ok", "done_fail", "orphaned"}
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    pools_root = Path(args.pools_root)
+    child_root = Path(args.child_root)
+    last_render = ""
+    prev_signatures: Dict[str, Tuple[str, str, str]] = {}
+    while True:
+        rec = resolve_run(args.target, pools_root, child_root)
+        current_signatures = rec_signatures(rec)
+        delta = changed_count(prev_signatures, current_signatures) if prev_signatures else 0
+        current = render_watch(rec, args.agent_limit, args.stale_sec, delta)
+        if current != last_render:
+            if not args.once and sys.stdout.isatty():
+                sys.stdout.write("\033[2J\033[H")
+            print(current)
+            last_render = current
+        prev_signatures = current_signatures
+        if args.once or (args.until_done and is_done(rec)):
+            return 0
+        time.sleep(max(0.2, float(args.tick_sec)))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Unified coordinator facade for child runs and pool runs.",
+        epilog=(
+            "Common examples:\n"
+            "  ./bin/swarm recent\n"
+            "  ./bin/swarm recent --state running\n"
+            "  ./bin/swarm show latest\n"
+            "  ./bin/swarm show active-child\n"
+            "  ./bin/swarm truth active-pool\n"
+            "  ./bin/swarm peek latest-child --source auto --lines 80\n"
+            "  ./bin/swarm peek pool-... --agent #2 --source monitor-log\n\n"
+            "Target shortcuts:\n"
+            "  latest | latest-child | latest-pool\n"
+            "  active | active-child | active-pool\n\n"
+            "Peek source auto mode follows the current activity source:\n"
+            "  last -> status -> log fallback\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--pools-root", default=str(DEFAULT_POOLS_ROOT), help="Pool runs root (default: state/runs)")
+    p.add_argument("--child-root", default=str(DEFAULT_CHILD_ROOT), help="Standalone child runs root (default: /tmp/chatgpt-send-child)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_recent = sub.add_parser("recent", help="List recent pool and child runs")
+    p_recent.add_argument("--kind", choices=["all", "pool", "child"], default="all")
+    p_recent.add_argument("--state", action="append", default=[], help="Filter by normalized state; repeat or pass comma-separated values")
+    p_recent.add_argument("--stale-sec", type=int, default=DEFAULT_STALE_SEC)
+    p_recent.add_argument("--limit", type=int, default=12)
+    p_recent.add_argument("--json", action="store_true")
+    p_recent.set_defaults(func=cmd_recent)
+
+    p_show = sub.add_parser("show", help="Show one run summary")
+    p_show.add_argument("target", help="Run path or run id")
+    p_show.add_argument("--stale-sec", type=int, default=DEFAULT_STALE_SEC)
+    p_show.add_argument("--json", action="store_true")
+    p_show.add_argument("--agent-limit", type=int, default=12)
+    p_show.set_defaults(func=cmd_show)
+
+    p_truth = sub.add_parser("truth", help="Compact coordinator truth screen for one run")
+    p_truth.add_argument("target", help="Run path or run id")
+    p_truth.add_argument("--stale-sec", type=int, default=DEFAULT_STALE_SEC)
+    p_truth.add_argument("--agent-limit", type=int, default=12)
+    p_truth.set_defaults(func=cmd_truth)
+
+    p_peek = sub.add_parser("peek", help="Show tail or full contents for a run artifact")
+    p_peek.add_argument("target", help="Run path or run id")
+    p_peek.add_argument("--agent", default=None, help="Pool agent selector: exact agent_id/run_id/key or #row from show output")
+    p_peek.add_argument("--source", choices=["auto", "last", "log", "monitor-log", "status", "result-json", "monitor-json"], default="auto")
+    p_peek.add_argument("--lines", type=int, default=40)
+    p_peek.add_argument("--full", action="store_true")
+    p_peek.set_defaults(func=cmd_peek)
+
+    p_watch = sub.add_parser("watch", help="Live watch of one run")
+    p_watch.add_argument("target", help="Run path or run id")
+    p_watch.add_argument("--tick-sec", type=float, default=1.0)
+    p_watch.add_argument("--stale-sec", type=int, default=DEFAULT_STALE_SEC)
+    p_watch.add_argument("--agent-limit", type=int, default=12)
+    p_watch.add_argument("--until-done", action="store_true")
+    p_watch.add_argument("--once", action="store_true")
+    p_watch.set_defaults(func=cmd_watch)
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -98,12 +98,18 @@ assert obj["done_fail"] == 1, obj
 assert obj["running"] == 2, obj
 assert obj["stuck"] == 1, obj
 assert obj["orphaned"] == 1, obj
+assert "read_only_policy_violation_total" in obj, obj
+assert "child_report_missing_total" in obj, obj
 classes = {row["run_id"]: row["state_class"] for row in obj["agents"]}
 assert classes["r_ok"] == "DONE_OK", classes
 assert classes["r_fail"] == "DONE_FAIL", classes
 assert classes["r_running"] == "RUNNING", classes
 assert classes["r_stuck"] == "STUCK", classes
 assert classes["r_orphan"] == "ORPHANED", classes
+for row in obj["agents"]:
+    assert "result_child_files_touched" in row, row
+    assert "result_child_overlap" in row, row
+    assert "result_child_checks" in row, row
 PY
 
 echo "OK"

@@ -240,6 +240,8 @@ declare -A AGENT_ID RUN_ID RUN_DIR ASSIGNED_CHAT_URL
 declare -A PID_FILE EXIT_FILE LAST_FILE RESULT_JSON STATUS_FILE LOG_FILE
 declare -A STATE_CLASS STATE_REASON LEGACY_STATE
 declare -A PID_VALUE ALIVE EXIT_CODE RESULT_STATUS RESULT_EXIT RESULT_PARSE_ERR
+declare -A RESULT_CHILD_SANDBOX_MODE RESULT_CHILD_FILES_TOUCHED RESULT_CHILD_OVERLAP RESULT_CHILD_CHECKS
+declare -A RESULT_CHILD_REPORT_MISSING_FIELDS RESULT_READ_ONLY_POLICY_VIOLATION RESULT_READ_ONLY_POLICY_NOTE
 declare -A LAST_STEP LAST_TAIL AGE_SEC LAST_UPDATE_EPOCH
 declare -A OBSERVED_CHAT_URL_BEFORE OBSERVED_CHAT_URL_AFTER
 declare -A ASSIGNED_CHAT_URL_NORM OBSERVED_CHAT_URL_NORM CHAT_PROOF
@@ -422,6 +424,13 @@ add_child_run() {
   RESULT_STATUS["$key"]=""
   RESULT_EXIT["$key"]=""
   RESULT_PARSE_ERR["$key"]="0"
+  RESULT_CHILD_SANDBOX_MODE["$key"]=""
+  RESULT_CHILD_FILES_TOUCHED["$key"]=""
+  RESULT_CHILD_OVERLAP["$key"]=""
+  RESULT_CHILD_CHECKS["$key"]=""
+  RESULT_CHILD_REPORT_MISSING_FIELDS["$key"]=""
+  RESULT_READ_ONLY_POLICY_VIOLATION["$key"]=""
+  RESULT_READ_ONLY_POLICY_NOTE["$key"]=""
   LAST_STEP["$key"]=""
   LAST_TAIL["$key"]=""
   AGE_SEC["$key"]="0"
@@ -619,6 +628,13 @@ refresh_result_cache() {
     RESULT_STATUS["$key"]=""
     RESULT_EXIT["$key"]=""
     RESULT_PARSE_ERR["$key"]="0"
+    RESULT_CHILD_SANDBOX_MODE["$key"]=""
+    RESULT_CHILD_FILES_TOUCHED["$key"]=""
+    RESULT_CHILD_OVERLAP["$key"]=""
+    RESULT_CHILD_CHECKS["$key"]=""
+    RESULT_CHILD_REPORT_MISSING_FIELDS["$key"]=""
+    RESULT_READ_ONLY_POLICY_VIOLATION["$key"]=""
+    RESULT_READ_ONLY_POLICY_NOTE["$key"]=""
     OBSERVED_CHAT_URL_BEFORE["$key"]=""
     OBSERVED_CHAT_URL_AFTER["$key"]=""
     RESULT_MTIME_CACHE["$key"]="0"
@@ -636,6 +652,13 @@ refresh_result_cache() {
   local parsed_exit=""
   local parsed_chat_before=""
   local parsed_chat_after=""
+  local parsed_child_sandbox_mode=""
+  local parsed_child_files_touched=""
+  local parsed_child_overlap=""
+  local parsed_child_checks=""
+  local parsed_child_report_missing_fields=""
+  local parsed_read_only_policy_violation=""
+  local parsed_read_only_policy_note=""
   mapfile -t parsed < <(python3 - "$result_file" <<'PY'
 import json
 import sys
@@ -658,16 +681,51 @@ else:
 
 chat_before = str(obj.get("specialist_chat_url", "") or "")
 chat_after = str(obj.get("pinned_route_url", "") or "")
+child_sandbox_mode = str(obj.get("child_sandbox_mode", "") or "")
+child_files_touched = str(obj.get("child_files_touched", "") or "")
+child_overlap = str(obj.get("child_overlap", "") or "")
+child_checks = str(obj.get("child_checks", "") or "")
+raw_missing_fields = obj.get("child_report_missing_fields", [])
+if isinstance(raw_missing_fields, list):
+    child_report_missing_fields = ",".join(str(x).strip() for x in raw_missing_fields if str(x).strip())
+else:
+    child_report_missing_fields = str(raw_missing_fields or "").strip()
+
+raw_read_only_violation = obj.get("read_only_policy_violation", "")
+if isinstance(raw_read_only_violation, bool):
+    read_only_violation = "1" if raw_read_only_violation else "0"
+elif isinstance(raw_read_only_violation, int):
+    read_only_violation = "1" if raw_read_only_violation != 0 else "0"
+elif isinstance(raw_read_only_violation, str):
+    read_only_violation = "1" if raw_read_only_violation.strip().lower() in ("1", "true", "yes") else "0"
+else:
+    read_only_violation = ""
+read_only_policy_note = str(obj.get("read_only_policy_note", "") or "")
+
 print(status)
 print(exit_s)
 print(chat_before)
 print(chat_after)
+print(child_sandbox_mode)
+print(child_files_touched)
+print(child_overlap)
+print(child_checks)
+print(child_report_missing_fields)
+print(read_only_violation)
+print(read_only_policy_note)
 PY
 )
   if [[ "${parsed[0]:-}" == "__PARSE_ERROR__" ]]; then
     RESULT_PARSE_ERR["$key"]="1"
     RESULT_STATUS["$key"]=""
     RESULT_EXIT["$key"]=""
+    RESULT_CHILD_SANDBOX_MODE["$key"]=""
+    RESULT_CHILD_FILES_TOUCHED["$key"]=""
+    RESULT_CHILD_OVERLAP["$key"]=""
+    RESULT_CHILD_CHECKS["$key"]=""
+    RESULT_CHILD_REPORT_MISSING_FIELDS["$key"]=""
+    RESULT_READ_ONLY_POLICY_VIOLATION["$key"]=""
+    RESULT_READ_ONLY_POLICY_NOTE["$key"]=""
     OBSERVED_CHAT_URL_BEFORE["$key"]=""
     OBSERVED_CHAT_URL_AFTER["$key"]=""
     return 0
@@ -677,10 +735,24 @@ PY
   parsed_exit="${parsed[1]:-}"
   parsed_chat_before="${parsed[2]:-}"
   parsed_chat_after="${parsed[3]:-}"
+  parsed_child_sandbox_mode="${parsed[4]:-}"
+  parsed_child_files_touched="${parsed[5]:-}"
+  parsed_child_overlap="${parsed[6]:-}"
+  parsed_child_checks="${parsed[7]:-}"
+  parsed_child_report_missing_fields="${parsed[8]:-}"
+  parsed_read_only_policy_violation="${parsed[9]:-}"
+  parsed_read_only_policy_note="${parsed[10]:-}"
 
   RESULT_PARSE_ERR["$key"]="0"
   RESULT_STATUS["$key"]="$parsed_status"
   RESULT_EXIT["$key"]="$parsed_exit"
+  RESULT_CHILD_SANDBOX_MODE["$key"]="$parsed_child_sandbox_mode"
+  RESULT_CHILD_FILES_TOUCHED["$key"]="$parsed_child_files_touched"
+  RESULT_CHILD_OVERLAP["$key"]="$parsed_child_overlap"
+  RESULT_CHILD_CHECKS["$key"]="$parsed_child_checks"
+  RESULT_CHILD_REPORT_MISSING_FIELDS["$key"]="$parsed_child_report_missing_fields"
+  RESULT_READ_ONLY_POLICY_VIOLATION["$key"]="$parsed_read_only_policy_violation"
+  RESULT_READ_ONLY_POLICY_NOTE["$key"]="$parsed_read_only_policy_note"
   OBSERVED_CHAT_URL_BEFORE["$key"]="$parsed_chat_before"
   OBSERVED_CHAT_URL_AFTER["$key"]="$parsed_chat_after"
 }
@@ -697,6 +769,7 @@ classify_child() {
   local log_file="${LOG_FILE[$key]}"
   local last_file="${LAST_FILE[$key]}"
   local run_dir="${RUN_DIR[$key]}"
+  local monitor_status_file="${run_dir}/${RUN_ID[$key]}.monitor.status.json"
 
   local pid=""
   pid="$(read_pid "$pid_file")"
@@ -729,14 +802,15 @@ classify_child() {
   fi
   LAST_TAIL["$key"]="$(short_line "$last_tail")"
 
-  local m_status m_log m_last m_result m_exit m_max
+  local m_status m_log m_last m_result m_exit m_monitor m_max
   m_status="$(file_mtime "$status_file")"
   m_log="$(file_mtime "$log_file")"
   m_last="$(file_mtime "$last_file")"
   m_result="$(file_mtime "${RESULT_JSON[$key]}")"
   m_exit="$(file_mtime "$exit_file")"
+  m_monitor="$(file_mtime "$monitor_status_file")"
   m_max="$m_status"
-  for candidate in "$m_log" "$m_last" "$m_result" "$m_exit"; do
+  for candidate in "$m_log" "$m_last" "$m_result" "$m_exit" "$m_monitor"; do
     if (( candidate > m_max )); then
       m_max="$candidate"
     fi
@@ -751,21 +825,38 @@ classify_child() {
   local klass="UNKNOWN"
   local reason="awaiting_artifacts"
   local result_exit="${RESULT_EXIT[$key]}"
+  local result_status="${RESULT_STATUS[$key]}"
   local parse_err="${RESULT_PARSE_ERR[$key]}"
+  local report_missing_fields="${RESULT_CHILD_REPORT_MISSING_FIELDS[$key]}"
+  local report_incomplete=0
+
+  if [[ -n "${report_missing_fields//[[:space:]]/}" ]] || [[ "${result_status:-}" == "E_CHILD_REPORT_INCOMPLETE" ]]; then
+    report_incomplete=1
+  fi
 
   if [[ -f "$exit_file" ]]; then
     if [[ "$exit_code" =~ ^-?[0-9]+$ ]]; then
       if [[ "$exit_code" == "0" ]]; then
-        klass="DONE_OK"
-        reason="exit_file_zero"
+        if [[ "$report_incomplete" == "1" ]]; then
+          klass="DONE_FAIL"
+          reason="exit_file_zero_report_incomplete"
+        else
+          klass="DONE_OK"
+          reason="exit_file_zero"
+        fi
       else
         klass="DONE_FAIL"
         reason="exit_file_nonzero"
       fi
     elif [[ "$result_exit" =~ ^-?[0-9]+$ ]]; then
       if [[ "$result_exit" == "0" ]]; then
-        klass="DONE_OK"
-        reason="result_json_zero_no_exit_parse"
+        if [[ "$report_incomplete" == "1" ]]; then
+          klass="DONE_FAIL"
+          reason="result_json_zero_no_exit_parse_report_incomplete"
+        else
+          klass="DONE_OK"
+          reason="result_json_zero_no_exit_parse"
+        fi
       else
         klass="DONE_FAIL"
         reason="result_json_nonzero_no_exit_parse"
@@ -776,8 +867,13 @@ classify_child() {
     fi
   elif [[ "$result_exit" =~ ^-?[0-9]+$ ]] && (( alive == 0 )); then
     if [[ "$result_exit" == "0" ]]; then
-      klass="DONE_OK"
-      reason="result_json_zero_no_exit_file"
+      if [[ "$report_incomplete" == "1" ]]; then
+        klass="DONE_FAIL"
+        reason="result_json_zero_no_exit_file_report_incomplete"
+      else
+        klass="DONE_OK"
+        reason="result_json_zero_no_exit_file"
+      fi
     else
       klass="DONE_FAIL"
       reason="result_json_nonzero_no_exit_file"
@@ -799,7 +895,12 @@ classify_child() {
   fi
 
   if [[ "$parse_err" == "1" ]]; then
-    reason="${reason},result_json_partial"
+    if [[ "$klass" == "DONE_OK" ]]; then
+      klass="DONE_FAIL"
+      reason="${reason},result_json_partial"
+    else
+      reason="${reason},result_json_partial"
+    fi
   fi
 
   STATE_CLASS["$key"]="$klass"
@@ -881,37 +982,47 @@ write_snapshot() {
   local tmp_rows
   tmp_rows="$(mktemp)"
   for key in "${ORDERED_KEYS[@]}"; do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$key" \
-      "${AGENT_ID[$key]}" \
-      "${RUN_ID[$key]}" \
-      "${RUN_DIR[$key]}" \
-      "${STATE_CLASS[$key]}" \
-      "${LEGACY_STATE[$key]}" \
-      "$(short_line "${STATE_REASON[$key]}")" \
-      "${PID_VALUE[$key]}" \
-      "${ALIVE[$key]}" \
-      "${EXIT_CODE[$key]}" \
-      "$(short_line "${RESULT_STATUS[$key]}")" \
-      "$(short_line "${RESULT_EXIT[$key]}")" \
-      "${RESULT_PARSE_ERR[$key]}" \
-      "$(short_line "${LAST_STEP[$key]}")" \
-      "$(short_line "${LAST_TAIL[$key]}")" \
-      "${AGE_SEC[$key]}" \
-      "$(short_line "${ASSIGNED_CHAT_URL[$key]}")" \
-      "$(short_line "${OBSERVED_CHAT_URL_BEFORE[$key]}")" \
-      "$(short_line "${OBSERVED_CHAT_URL_AFTER[$key]}")" \
-      "$(short_line "${ASSIGNED_CHAT_URL_NORM[$key]}")" \
-      "$(short_line "${OBSERVED_CHAT_URL_NORM[$key]}")" \
-      "$(short_line "${CHAT_PROOF[$key]}")" \
-      "${PID_FILE[$key]}" \
-      "${EXIT_FILE[$key]}" \
-      "${STATUS_FILE[$key]}" \
-      "${LOG_FILE[$key]}" \
-      "${LAST_FILE[$key]}" \
-      "${RESULT_JSON[$key]}" \
-      "${LAST_UPDATE_EPOCH[$key]}" \
-      "$(now_iso)" >>"$tmp_rows"
+    local -a row
+    row=(
+      "$key"
+      "${AGENT_ID[$key]}"
+      "${RUN_ID[$key]}"
+      "${RUN_DIR[$key]}"
+      "${STATE_CLASS[$key]}"
+      "${LEGACY_STATE[$key]}"
+      "$(short_line "${STATE_REASON[$key]}")"
+      "${PID_VALUE[$key]}"
+      "${ALIVE[$key]}"
+      "${EXIT_CODE[$key]}"
+      "$(short_line "${RESULT_STATUS[$key]}")"
+      "$(short_line "${RESULT_EXIT[$key]}")"
+      "${RESULT_PARSE_ERR[$key]}"
+      "$(short_line "${RESULT_CHILD_SANDBOX_MODE[$key]}")"
+      "$(short_line "${RESULT_CHILD_FILES_TOUCHED[$key]}")"
+      "$(short_line "${RESULT_CHILD_OVERLAP[$key]}")"
+      "$(short_line "${RESULT_CHILD_CHECKS[$key]}")"
+      "$(short_line "${RESULT_CHILD_REPORT_MISSING_FIELDS[$key]}")"
+      "$(short_line "${RESULT_READ_ONLY_POLICY_VIOLATION[$key]}")"
+      "$(short_line "${RESULT_READ_ONLY_POLICY_NOTE[$key]}")"
+      "$(short_line "${LAST_STEP[$key]}")"
+      "$(short_line "${LAST_TAIL[$key]}")"
+      "${AGE_SEC[$key]}"
+      "$(short_line "${ASSIGNED_CHAT_URL[$key]}")"
+      "$(short_line "${OBSERVED_CHAT_URL_BEFORE[$key]}")"
+      "$(short_line "${OBSERVED_CHAT_URL_AFTER[$key]}")"
+      "$(short_line "${ASSIGNED_CHAT_URL_NORM[$key]}")"
+      "$(short_line "${OBSERVED_CHAT_URL_NORM[$key]}")"
+      "$(short_line "${CHAT_PROOF[$key]}")"
+      "${PID_FILE[$key]}"
+      "${EXIT_FILE[$key]}"
+      "${STATUS_FILE[$key]}"
+      "${LOG_FILE[$key]}"
+      "${LAST_FILE[$key]}"
+      "${RESULT_JSON[$key]}"
+      "${LAST_UPDATE_EPOCH[$key]}"
+      "$(now_iso)"
+    )
+    (IFS=$'\t'; printf '%s\n' "${row[*]}") >>"$tmp_rows"
   done
 
   python3 - "$tmp_rows" "$SUMMARY_JSON" "$SUMMARY_CSV" "$REGISTRY_FILE" "$ROSTER_JSONL" \
@@ -945,7 +1056,7 @@ with open(rows_file, encoding="utf-8") as f:
         if not line:
             continue
         parts = line.split("\t")
-        if len(parts) != 30:
+        if len(parts) != 37:
             continue
         (
             key,
@@ -961,6 +1072,13 @@ with open(rows_file, encoding="utf-8") as f:
             result_status,
             result_exit,
             parse_err,
+            result_child_sandbox_mode,
+            result_child_files_touched,
+            result_child_overlap,
+            result_child_checks,
+            result_child_report_missing_fields,
+            result_read_only_policy_violation,
+            result_read_only_policy_note,
             last_step,
             last_tail,
             age_sec,
@@ -994,6 +1112,13 @@ with open(rows_file, encoding="utf-8") as f:
                 "result_status": result_status or None,
                 "result_exit": int(result_exit) if result_exit.lstrip("-").isdigit() else None,
                 "result_parse_error": parse_err == "1",
+                "result_child_sandbox_mode": result_child_sandbox_mode or None,
+                "result_child_files_touched": result_child_files_touched or None,
+                "result_child_overlap": result_child_overlap or None,
+                "result_child_checks": result_child_checks or None,
+                "result_child_report_missing_fields": result_child_report_missing_fields or None,
+                "result_read_only_policy_violation": result_read_only_policy_violation in ("1", "true", "yes"),
+                "result_read_only_policy_note": result_read_only_policy_note or None,
                 "last_step": last_step or None,
                 "last_tail": last_tail or None,
                 "age_sec": int(age_sec) if age_sec.isdigit() else None,
@@ -1039,6 +1164,8 @@ payload = {
     "chat_ok_total": sum(1 for r in agents if r.get("chat_proof") == "ok"),
     "chat_mismatch_total": sum(1 for r in agents if r.get("chat_proof") == "mismatch"),
     "chat_unknown_total": sum(1 for r in agents if r.get("chat_proof") == "unknown"),
+    "read_only_policy_violation_total": sum(1 for r in agents if r.get("result_read_only_policy_violation")),
+    "child_report_missing_total": sum(1 for r in agents if r.get("result_child_report_missing_fields")),
     "agents": agents,
 }
 
@@ -1061,6 +1188,13 @@ header = [
     "result_status",
     "result_exit",
     "result_parse_error",
+    "result_child_sandbox_mode",
+    "result_child_files_touched",
+    "result_child_overlap",
+    "result_child_checks",
+    "result_child_report_missing_fields",
+    "result_read_only_policy_violation",
+    "result_read_only_policy_note",
     "last_step",
     "last_tail",
     "age_sec",

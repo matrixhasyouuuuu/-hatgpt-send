@@ -24,8 +24,14 @@ while [[ $# -gt 0 ]]; do
 done
 cat >/dev/null || true
 if [[ -n "${out:-}" ]]; then
-  printf '%s\n' 'CHILD_RESULT: agent pool follow mock done' >"$out"
+  printf '%s\n' 'CHILD_FILES_TOUCHED: none' >"$out"
+  printf '%s\n' 'CHILD_OVERLAP: none' >>"$out"
+  printf '%s\n' 'CHILD_CHECKS: none' >>"$out"
+  printf '%s\n' 'CHILD_RESULT: agent pool follow mock done' >>"$out"
 fi
+printf '%s\n' 'CHILD_FILES_TOUCHED: none'
+printf '%s\n' 'CHILD_OVERLAP: none'
+printf '%s\n' 'CHILD_CHECKS: none'
 printf '%s\n' 'CHILD_RESULT: agent pool follow mock done'
 EOF
 chmod +x "$fake_codex"
@@ -65,7 +71,8 @@ out="$(
     --retry-max 0 \
     --log-dir "$pool_dir" \
     --browser-policy optional \
-    --no-init-specialist-chat \
+    --open-browser \
+    --init-specialist-chat \
     --codex-bin "$fake_codex" \
     --chatgpt-send-path "$CHATGPT_SEND_BIN" 2>&1
 )"

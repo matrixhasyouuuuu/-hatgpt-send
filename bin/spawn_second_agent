@@ -9,7 +9,8 @@ SWARM_PHILOSOPHY_DOC="${ROOT_DIR}/AGENTS.md"
 #
 # Main use-case:
 # - primary agent calls this helper
-# - by default child uses the same Specialist browser/profile/cookies as primary
+# - by default child runs as a local non-browser child agent
+# - Specialist/browser handoff is opt-in and should be enabled only when explicitly needed
 # - optional isolated mode gives child its own CHATGPT_SEND_ROOT + CDP port
 # - optional separate terminal window launcher
 # - optional wait mode to return child final message
@@ -30,13 +31,15 @@ Options:
   --shared-browser            Use primary browser/profile/cookies (default)
   --isolated-browser          Use separate browser/profile/cookies for child
   --browser-required          Child must use Specialist/browser and report evidence
-  --browser-optional          Child may decide whether to use Specialist/browser (default)
-  --browser-disabled          Child must not use Specialist/browser
-  --init-specialist-chat      Create a dedicated Specialist chat for this child (default)
+  --browser-optional          Child may decide whether to use Specialist/browser
+  --browser-disabled          Child must not use Specialist/browser (default)
+  --init-specialist-chat      Create a dedicated Specialist chat for this child
   --no-init-specialist-chat   Do not auto-create a dedicated Specialist chat
   --wait                      Wait for child completion and print result
   --timeout-sec N             Wait timeout in seconds (default: 3600)
-  --open-browser              Open Specialist browser for child (default)
+  --child-sandbox MODE        Sandbox for child codex exec: read-only|workspace-write|danger-full-access (default: workspace-write)
+  --read-only-task            Shortcut for --child-sandbox read-only (analysis-safe mode; child must report CHILD_FILES_TOUCHED: none)
+  --open-browser              Open Specialist browser for child
   --no-open-browser           Skip browser open
   --skip-git-repo-check       Pass --skip-git-repo-check to child codex exec (default)
   --no-skip-git-repo-check    Do not pass --skip-git-repo-check
@@ -63,8 +66,8 @@ Options:
 
 Output:
   Prints child metadata (RUN_ID, CHILD_RUN_ID, CHILD_RUN_DIR, LOG_FILE, LAST_FILE, EXIT_FILE, STATE_ROOT, CODEX_CHATGPT_SEND_ROOT, CDP_PORT).
-  In no-wait mode also prints monitor metadata (AUTO_MONITOR, MONITOR_LOG_FILE, MONITOR_PID_FILE).
-  In --wait mode also prints CHILD_STATUS and CHILD_RESULT.
+  In both wait and no-wait modes prints monitor metadata (AUTO_MONITOR, MONITOR_LOG_FILE, MONITOR_PID_FILE, MONITOR_STATUS_JSON_FILE).
+  In --wait mode also prints CHILD_STATUS and CHILD_RESULT, and streams WAIT_PROGRESS heartbeats to stderr.
 EOF
 }
 
@@ -94,7 +97,8 @@ ITERATIONS=3
 LAUNCHER="auto"
 WAIT_MODE=0
 TIMEOUT_SEC=3600
-OPEN_BROWSER=1
+CHILD_SANDBOX_MODE="${SPAWN_CHILD_SANDBOX_MODE:-workspace-write}"
+OPEN_BROWSER=0
 LOG_DIR="/tmp/chatgpt-send-child"
 LOG_DIR_SET=0
 STATE_ROOT=""
@@ -110,9 +114,9 @@ AGENT_NAME=""
 TEAM_GOAL=""
 declare -a TEAM_PEERS=()
 SWARM_CONTEXT_REQUIRED=0
-BROWSER_POLICY="optional"
+BROWSER_POLICY="disabled"
 SKIP_GIT_REPO_CHECK=1
-INIT_SPECIALIST_CHAT=1
+INIT_SPECIALIST_CHAT=0
 AUTO_MONITOR="${SPAWN_AUTO_MONITOR:-1}"
 AUTO_MONITOR_STDOUT="${SPAWN_AUTO_MONITOR_STDOUT:-0}"
 AUTO_MONITOR_POLL_SEC="${SPAWN_AUTO_MONITOR_POLL_SEC:-2}"
@@ -141,6 +145,8 @@ while [[ $# -gt 0 ]]; do
     --no-init-specialist-chat) INIT_SPECIALIST_CHAT=0; shift;;
     --wait) WAIT_MODE=1; shift;;
     --timeout-sec) TIMEOUT_SEC="${2:-}"; shift 2;;
+    --child-sandbox) CHILD_SANDBOX_MODE="${2:-}"; shift 2;;
+    --read-only-task) CHILD_SANDBOX_MODE="read-only"; shift;;
     --open-browser) OPEN_BROWSER=1; shift;;
     --no-open-browser) OPEN_BROWSER=0; shift;;
     --skip-git-repo-check) SKIP_GIT_REPO_CHECK=1; shift;;
@@ -189,6 +195,10 @@ if [[ ! "$TIMEOUT_SEC" =~ ^[0-9]+$ ]] || (( TIMEOUT_SEC < 1 )); then
   echo "Error: --timeout-sec must be a positive integer." >&2
   exit 2
 fi
+if [[ "$CHILD_SANDBOX_MODE" != "read-only" && "$CHILD_SANDBOX_MODE" != "workspace-write" && "$CHILD_SANDBOX_MODE" != "danger-full-access" ]]; then
+  echo "Error: --child-sandbox must be read-only|workspace-write|danger-full-access." >&2
+  exit 2
+fi
 if [[ "$LAUNCHER" != "auto" && "$LAUNCHER" != "window" && "$LAUNCHER" != "direct" ]]; then
   echo "Error: --launcher must be auto|window|direct." >&2
   exit 2
@@ -230,10 +240,6 @@ if [[ "$BROWSER_POLICY" == "disabled" ]]; then
 elif [[ "$BROWSER_POLICY" == "required" ]]; then
   OPEN_BROWSER=1
 fi
-if (( WAIT_MODE == 1 )); then
-  AUTO_MONITOR=0
-fi
-
 if [[ ! -d "$PROJECT_PATH" ]]; then
   echo "Error: project path does not exist: $PROJECT_PATH" >&2
   exit 2
@@ -338,8 +344,8 @@ if (( STATE_ROOT_SET == 0 )); then
 fi
 mkdir -p "$STATE_ROOT/state"
 
-# Codex child runs in workspace-write sandbox (project path + /tmp), so
-# CHATGPT_SEND_ROOT used by commands inside child must be writable there.
+# Child codex sandbox may vary by mode, but defaults to workspace-write.
+# Keep CHATGPT_SEND_ROOT under project path so child can write runtime state when sandbox allows it.
 CODEX_CHATGPT_SEND_ROOT="${PROJECT_PATH}/.chatgpt_send_child_state/${run_id}"
 mkdir -p "$CODEX_CHATGPT_SEND_ROOT/state"
 
@@ -431,33 +437,64 @@ else
 fi
 team_goal_effective="${TEAM_GOAL:-${TASK_TEXT}}"
 peer_lines_block="none"
+peer_count_effective=0
 if (( ${#TEAM_PEERS[@]} > 0 )); then
   peer_lines_block=""
   for peer_line in "${TEAM_PEERS[@]}"; do
     [[ -n "${peer_line//[[:space:]]/}" ]] || continue
     peer_lines_block+="- ${peer_line}"$'\n'
+    peer_count_effective=$((peer_count_effective + 1))
   done
   peer_lines_block="${peer_lines_block%$'\n'}"
   [[ -n "${peer_lines_block//[[:space:]]/}" ]] || peer_lines_block="none"
 fi
+team_size_effective=$((peer_count_effective + 1))
+read_only_prompt_line=""
+if [[ "$CHILD_SANDBOX_MODE" == "read-only" ]]; then
+  read_only_prompt_line="- Read-only mode: нельзя изменять/создавать/удалять файлы. Разрешены только чтение и анализ."
+fi
 
-cat >"$prompt_file" <<EOF
-Ты второй агент (child agent), запущенный главным агентом.
-
-Контекст:
-- Project path: ${PROJECT_PATH}
-- Child name/role: ${child_name_effective}
-- Child id: ${child_id_effective}
-- Child identity (display): ${child_identity_label}
-- Team goal (shared): ${team_goal_effective}
-- Peer assignments (swarm context):
-${peer_lines_block}
-- User task: ${TASK_TEXT}
-- Target iterations hint: ${ITERATIONS}
-- Browser policy: ${BROWSER_POLICY}
+{
+  printf '%s\n' 'Ты второй агент (child agent), запущенный главным агентом.'
+  printf '\n'
+  printf '%s\n' 'Контекст:'
+  printf '%s\n' "- Project path: ${PROJECT_PATH}"
+  printf '%s\n' "- Child name/role: ${child_name_effective}"
+  printf '%s\n' "- Child id: ${child_id_effective}"
+  printf '%s\n' "- Child identity (display): ${child_identity_label}"
+  printf '%s\n' "- Team goal (shared): ${team_goal_effective}"
+  printf '%s\n' "- Team size now (N): ${team_size_effective} (ты + ${peer_count_effective} peer-агентов)"
+  printf '%s\n' '- Peer assignments (swarm context):'
+  printf '%s\n' "${peer_lines_block}"
+  printf '%s\n' "- User task: ${TASK_TEXT}"
+  printf '%s\n' "- Target iterations hint: ${ITERATIONS}"
+  printf '%s\n' "- Browser policy: ${BROWSER_POLICY}"
+  printf '%s\n' "- Child sandbox mode: ${CHILD_SANDBOX_MODE}"
+  if [[ -n "${read_only_prompt_line:-}" ]]; then
+    printf '%s\n' "${read_only_prompt_line}"
+  fi
+  printf '\n'
+  cat <<'EOF'
+Пояснение простыми словами (важно прочитать перед работой):
+- Что такое "рой": это командная работа нескольких child-агентов над одной общей задачей пользователя. Ты не один.
+- Что такое "снимок роя": это краткая карточка текущей командной ситуации (цель, этап, состав, кто за что отвечает). Нужен, чтобы все работали согласованно.
+- Что такое "общая цель роя": конечный результат, который нужен главному агенту для ответа пользователю. Это общий фокус для всех child-агентов.
+- Что такое "фаза" (например "Phase 1"): текущий этап работы. Обычно:
+  - Phase 1: сбор фактов/разведка;
+  - Phase 2: проверка и сверка;
+  - Phase 3: интеграция и финальные выводы.
+  Если в User task указана другая фаза, следуй ей.
+- Что такое "размер роя N": сколько агентов сейчас участвует в задаче суммарно, включая тебя.
+- Что такое "peer-агенты": остальные участники роя и их зоны ответственности. Это не фон, это рабочие границы координации.
+- Зачем тебе знать peers: чтобы не делать дубли, а закрывать свою часть и помогать интеграции итогов.
+- Что такое "overlap": пересечение с работой peer-агента. Пересечение допустимо, но его нужно явно отметить и не дублировать вслепую.
+- Что значит твоя "роль": твой основной участок ответственности в общей задаче. В первую очередь закрой свой участок.
+- Ожидаемый результат от тебя: короткий, проверяемый вклад в общую цель + явная фиксация overlap/проверок/результата.
 
 ОБЯЗАТЕЛЬНО:
-1) Работай в ${PROJECT_PATH}.
+EOF
+  printf '%s\n' "1) Работай в ${PROJECT_PATH}."
+  cat <<'EOF'
 2) Не меняй цель пользователя и не подменяй задачу: выполни именно User task.
 3) Для Specialist используй /home/matrix/projects/chatgpt-send/bin/chatgpt_send с переменными окружения CHATGPT_SEND_ROOT и CHATGPT_SEND_CDP_PORT.
 4) Пиши ВСЕ сообщения и финальный ответ только на русском языке.
@@ -479,9 +516,11 @@ ${peer_lines_block}
    - CHILD_FILES_TOUCHED: <comma-separated paths | none>
    - CHILD_OVERLAP: <none | что пересеклось и что сделал>
    - CHILD_CHECKS: <какие проверки/тесты запускал | none>
+   - Не копируй текст в угловых скобках буквально: замени его реальными значениями. Если файлов не трогал, пиши ровно `CHILD_FILES_TOUCHED: none`.
 13) Сделай задачу и в финале дай короткий результат для главного агента.
 14) Последняя строка ответа должна начинаться так: CHILD_RESULT:
 EOF
+} >"$prompt_file"
 
 cat >"$runner_file" <<EOF
 #!/usr/bin/env bash
@@ -495,8 +534,8 @@ export CHATGPT_SEND_LOCK_TIMEOUT_SEC='180'
 export CHATGPT_SEND_AUTO_TIMEOUT_SEC='${CHATGPT_SEND_AUTO_TIMEOUT_SEC:-120}'
 export CHATGPT_SEND_MAX_CDP_SLOTS='${CHATGPT_SEND_MAX_CDP_SLOTS:-2}'
 export CHATGPT_SEND_SLOT_WAIT_TIMEOUT_SEC='${CHATGPT_SEND_SLOT_WAIT_TIMEOUT_SEC:-180}'
-export CHATGPT_SEND_RUN_ID="\${CHATGPT_SEND_RUN_ID:-${run_id}}"
-export CHATGPT_SEND_LOG_DIR="\${CHATGPT_SEND_LOG_DIR:-${CHATGPT_SEND_CHILD_LOG_DIR}}"
+export CHATGPT_SEND_RUN_ID='${run_id}'
+export CHATGPT_SEND_LOG_DIR='${CHATGPT_SEND_CHILD_LOG_DIR}'
 export CHATGPT_SEND_TRANSPORT="\${CHATGPT_SEND_TRANSPORT:-${CHATGPT_SEND_TRANSPORT:-cdp}}"
 CHILD_RESULT_JSON='${child_result_file}'
 STARTED_AT_ISO="\$(date -Iseconds)"
@@ -505,6 +544,19 @@ STATUS="UNKNOWN"
 SLOT_USED=0
 BROWSER_USED=0
 BROWSER_EVIDENCE_WRITTEN=0
+CHILD_FILES_TOUCHED_VALUE=""
+CHILD_FILES_TOUCHED_SOURCE="none"
+CHILD_OVERLAP_VALUE=""
+CHILD_OVERLAP_SOURCE="none"
+CHILD_CHECKS_VALUE=""
+CHILD_CHECKS_SOURCE="none"
+CHILD_REPORT_MISSING_FIELDS="CHILD_FILES_TOUCHED,CHILD_OVERLAP,CHILD_CHECKS"
+READ_ONLY_POLICY_VIOLATION=0
+READ_ONLY_POLICY_NOTE="not_checked"
+CHILD_ABORT_SIGNAL=""
+CHILD_ABORT_RC=""
+USAGE_LIMIT_DETECTED=0
+USAGE_LIMIT_RETRY_HINT=""
 : > '${status_file}'
 echo \$\$ > '${pid_file}'
 
@@ -535,6 +587,138 @@ flow_ok() {
   echo "\${line}" >> '${status_file}'
 }
 
+extract_child_report_field() {
+  local key="\$1"
+  local out_value_var="\$2"
+  local out_source_var="\$3"
+  local value=""
+  local source="none"
+  local parse_mode=""
+  local -a file_match=()
+  extract_child_report_field_from_path() {
+    local parse_key="\$1"
+    local parse_path="\$2"
+    python3 - "\${parse_key}" "\${parse_path}" <<'PY'
+import pathlib
+import re
+import sys
+
+key = sys.argv[1]
+path = pathlib.Path(sys.argv[2])
+if not path.exists():
+    raise SystemExit(0)
+
+bullet_prefix = re.compile(r'^(?:[-*+•]\s+|\d+[.)]\s+)+')
+pattern = re.compile(rf'^{re.escape(key)}\s*[:=]\s*(.*?)\s*$')
+
+for raw_line in reversed(path.read_text(encoding="utf-8", errors="ignore").splitlines()):
+    candidate = raw_line.strip()
+    if not candidate:
+        continue
+    normalized = bullet_prefix.sub("", candidate)
+    normalized = re.sub(r'^\[child\]\s+', '', normalized)
+    normalized = normalized.replace(chr(96), "").replace("**", "").replace("__", "")
+    match = pattern.match(normalized)
+    if not match:
+        continue
+    value = match.group(1).strip()
+    mode = "strict"
+    if candidate != normalized or "=" in normalized or not re.match(rf'^{re.escape(key)}\s*:\s*', candidate):
+        mode = "normalized"
+    print(value)
+    print(mode)
+    raise SystemExit(0)
+PY
+  }
+  if [[ -f '${last_file}' ]]; then
+    mapfile -t file_match < <(extract_child_report_field_from_path "\${key}" '${last_file}')
+    if (( \${#file_match[@]} > 0 )); then
+      value="\${file_match[0]:-}"
+      parse_mode="\${file_match[1]:-strict}"
+      source="last_file"
+      if [[ "\${parse_mode}" == "normalized" ]]; then
+        source="last_file_normalized"
+      fi
+    fi
+  fi
+  if [[ "\${source}" == "none" ]] && [[ -f '${log_file}' ]]; then
+    mapfile -t file_match < <(extract_child_report_field_from_path "\${key}" '${log_file}')
+    if (( \${#file_match[@]} > 0 )); then
+      value="\${file_match[0]:-}"
+      parse_mode="\${file_match[1]:-strict}"
+      source="log_file"
+      if [[ "\${parse_mode}" == "normalized" ]]; then
+        source="log_file_normalized"
+      fi
+    fi
+  fi
+  if [[ -n "\${value:-}" ]] && [[ "\${value}" == \<*\> ]]; then
+    value=""
+  fi
+  printf -v "\${out_value_var}" '%s' "\${value}"
+  printf -v "\${out_source_var}" '%s' "\${source}"
+}
+
+normalize_none_sentinel() {
+  local value="\$1"
+  local compact=""
+  compact="\$(printf '%s' "\${value,,}" | tr -cd '[:alnum:]')"
+  if [[ "\${compact}" == "none" ]]; then
+    printf 'none'
+  else
+    printf '%s' "\${value}"
+  fi
+}
+
+detect_usage_limit_failure() {
+  local original_exit="\$1"
+  local combined=""
+  combined="\$(
+    {
+      if [[ -f '${log_file}' ]]; then
+        cat '${log_file}'
+      fi
+      if [[ -f '${last_file}' ]]; then
+        cat '${last_file}'
+      fi
+    } 2>/dev/null || true
+  )"
+  if [[ -z "\${combined:-}" ]]; then
+    return 1
+  fi
+  if ! grep -Fq "You've hit your usage limit" <<<"\${combined}" \
+    && ! grep -Fq "purchase more credits" <<<"\${combined}" \
+    && ! grep -Fq "codex/settings/usage" <<<"\${combined}"; then
+    return 1
+  fi
+  USAGE_LIMIT_DETECTED=1
+  USAGE_LIMIT_RETRY_HINT="\$(
+    printf '%s\n' "\${combined}" \
+      | sed -n "s/.*try again at \([^.\r\n]*\).*/\1/p" \
+      | tail -n 1 \
+      | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+  )"
+  if [[ "\${STATUS:-UNKNOWN}" == "UNKNOWN" ]] || [[ "\${STATUS:-UNKNOWN}" == "E_CHILD_FAILED" ]]; then
+    STATUS="E_CHILD_USAGE_LIMIT"
+  fi
+  if [[ -n "\${USAGE_LIMIT_RETRY_HINT:-}" ]]; then
+    echo "[child] error_code=E_CHILD_USAGE_LIMIT retry_hint=\${USAGE_LIMIT_RETRY_HINT} original_exit=\${original_exit}" >> '${log_file}'
+  else
+    echo "[child] error_code=E_CHILD_USAGE_LIMIT original_exit=\${original_exit}" >> '${log_file}'
+  fi
+  return 0
+}
+
+detect_child_browser_used() {
+  local browser_used_value=""
+  local browser_used_source="none"
+  extract_child_report_field "CHILD_BROWSER_USED" browser_used_value browser_used_source
+  if [[ "\${browser_used_source}" != "none" ]] && [[ "\${browser_used_value}" =~ ^yes([[:space:];]|$) ]]; then
+    return 0
+  fi
+  return 1
+}
+
 {
   echo "[child] run_id=${run_id}"
   echo "[child] project=${PROJECT_PATH}"
@@ -561,10 +745,16 @@ write_child_result_json() {
   local finished_at_iso="\$2"
   local duration_sec="\$3"
   local status_value="\${STATUS:-UNKNOWN}"
+  local missing_fields_raw="\${CHILD_REPORT_MISSING_FIELDS:-}"
 
-  if [[ -f '${log_file}' ]] && grep -q 'CHILD_BROWSER_USED:' '${log_file}'; then
-    BROWSER_USED=1
-  elif [[ -f '${last_file}' ]] && grep -q 'CHILD_BROWSER_USED:' '${last_file}'; then
+  if [[ "\${rc}" == "0" ]] && [[ -n "\${missing_fields_raw}" ]]; then
+    rc=48
+    if [[ -z "\${status_value}" ]] || [[ "\${status_value}" == "UNKNOWN" ]] || [[ "\${status_value}" == "OK" ]]; then
+      status_value="E_CHILD_REPORT_INCOMPLETE"
+    fi
+  fi
+
+  if detect_child_browser_used; then
     BROWSER_USED=1
   else
     BROWSER_USED=0
@@ -575,11 +765,14 @@ write_child_result_json() {
   elif [[ -z "\${status_value}" ]] || [[ "\${status_value}" == "UNKNOWN" ]]; then
     status_value="E_CHILD_FAILED"
   fi
+  if [[ -n "\${CHILD_ABORT_SIGNAL:-}" ]] && [[ "\${status_value}" == "E_CHILD_FAILED" ]]; then
+    status_value="E_CHILD_ABORTED_\${CHILD_ABORT_SIGNAL}"
+  fi
   if [[ '${BROWSER_POLICY}' == 'required' ]] && [[ "\${BROWSER_USED}" != "1" ]] && [[ "\${rc}" != "0" ]]; then
     status_value="E_CHILD_BROWSER_REQUIRED_NOT_USED"
   fi
 
-  python3 - "\${CHILD_RESULT_JSON}" '${run_id}' "\${status_value}" "\${rc}" '${BROWSER_POLICY}' "\${BROWSER_USED}" "\${SLOT_USED}" "\${child_chat_url:-}" "\${CHATGPT_SEND_FORCE_CHAT_URL:-}" "\${STARTED_AT_ISO}" "\${finished_at_iso}" "\${duration_sec}" '${log_file}' <<'PY'
+  python3 - "\${CHILD_RESULT_JSON}" '${run_id}' "\${status_value}" "\${rc}" '${BROWSER_POLICY}' "\${BROWSER_USED}" "\${SLOT_USED}" "\${child_chat_url:-}" "\${CHATGPT_SEND_FORCE_CHAT_URL:-}" "\${STARTED_AT_ISO}" "\${finished_at_iso}" "\${duration_sec}" '${log_file}' '${CHILD_SANDBOX_MODE}' "\${CHILD_FILES_TOUCHED_VALUE:-}" "\${CHILD_FILES_TOUCHED_SOURCE:-none}" "\${CHILD_OVERLAP_VALUE:-}" "\${CHILD_OVERLAP_SOURCE:-none}" "\${CHILD_CHECKS_VALUE:-}" "\${CHILD_CHECKS_SOURCE:-none}" "\${CHILD_RESULT_VALUE:-}" "\${CHILD_RESULT_SOURCE:-none}" "\${CHILD_REPORT_MISSING_FIELDS:-}" "\${READ_ONLY_POLICY_VIOLATION:-0}" "\${READ_ONLY_POLICY_NOTE:-not_applicable}" "\${USAGE_LIMIT_RETRY_HINT:-}" <<'PY'
 import json
 import pathlib
 import sys
@@ -597,6 +790,21 @@ started_at = sys.argv[10]
 finished_at = sys.argv[11]
 duration_sec = int(sys.argv[12])
 log_path = sys.argv[13]
+child_sandbox_mode = str(sys.argv[14] or "")
+child_files_touched = str(sys.argv[15] or "")
+child_files_touched_source = str(sys.argv[16] or "")
+child_overlap = str(sys.argv[17] or "")
+child_overlap_source = str(sys.argv[18] or "")
+child_checks = str(sys.argv[19] or "")
+child_checks_source = str(sys.argv[20] or "")
+child_result = str(sys.argv[21] or "")
+child_result_source = str(sys.argv[22] or "")
+child_report_missing_fields_raw = str(sys.argv[23] or "")
+read_only_policy_violation = str(sys.argv[24] or "0") == "1"
+read_only_policy_note = str(sys.argv[25] or "")
+usage_limit_retry_hint = str(sys.argv[26] or "")
+
+missing_fields = [s for s in (part.strip() for part in child_report_missing_fields_raw.split(",")) if s]
 
 payload = {
     "run_id": run_id,
@@ -611,6 +819,20 @@ payload = {
     "finished_at": finished_at,
     "duration_sec": duration_sec,
     "log_path": log_path,
+    "child_sandbox_mode": child_sandbox_mode,
+    "child_files_touched": child_files_touched,
+    "child_files_touched_source": child_files_touched_source,
+    "child_overlap": child_overlap,
+    "child_overlap_source": child_overlap_source,
+    "child_checks": child_checks,
+    "child_checks_source": child_checks_source,
+    "child_result": child_result,
+    "child_result_source": child_result_source,
+    "child_report_missing_fields": missing_fields,
+    "read_only_policy_enforced": child_sandbox_mode == "read-only",
+    "read_only_policy_violation": read_only_policy_violation,
+    "read_only_policy_note": read_only_policy_note,
+    "usage_limit_retry_hint": usage_limit_retry_hint,
 }
 out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -625,8 +847,18 @@ child_finalize() {
   if [[ "\${finished_at_epoch}" =~ ^[0-9]+$ ]] && [[ "\${STARTED_AT_EPOCH}" =~ ^[0-9]+$ ]] && (( finished_at_epoch >= STARTED_AT_EPOCH )); then
     duration_sec=\$((finished_at_epoch - STARTED_AT_EPOCH))
   fi
+  if [[ -n "\${CHILD_ABORT_RC:-}" ]]; then
+    rc="\${CHILD_ABORT_RC}"
+  fi
   if [[ -f '${status_file}' ]]; then
     cat '${status_file}' >> '${last_file}' 2>/dev/null || true
+  fi
+  if [[ "\${rc}" == "0" ]] && [[ -n "\${CHILD_REPORT_MISSING_FIELDS:-}" ]]; then
+    rc=48
+    if [[ -z "\${STATUS:-}" ]] || [[ "\${STATUS}" == "UNKNOWN" ]] || [[ "\${STATUS}" == "OK" ]]; then
+      STATUS="E_CHILD_REPORT_INCOMPLETE"
+    fi
+    echo "[child] report_completeness_check=failed code=48 missing=\${CHILD_REPORT_MISSING_FIELDS}" >> '${log_file}'
   fi
   echo "\${rc}" > '${exit_file}'
   echo "[child] exit_code=\${rc}" >> '${log_file}'
@@ -634,6 +866,21 @@ child_finalize() {
   write_child_result_json "\${rc}" "\${finished_at_iso}" "\${duration_sec}" || echo "[child] child_result_json_write=failed path=\${CHILD_RESULT_JSON}" >> '${log_file}'
 }
 trap child_finalize EXIT
+
+child_abort_signal() {
+  local sig="\$1"
+  local rc="\$2"
+  CHILD_ABORT_SIGNAL="\${sig}"
+  CHILD_ABORT_RC="\${rc}"
+  if [[ -z "\${STATUS:-}" ]] || [[ "\${STATUS}" == "UNKNOWN" ]] || [[ "\${STATUS}" == "OK" ]]; then
+    STATUS="E_CHILD_ABORTED_\${sig}"
+  fi
+  echo "[child] abort_signal=\${sig} rc=\${rc}" >> '${log_file}'
+  exit "\${rc}"
+}
+trap 'child_abort_signal TERM 143' TERM
+trap 'child_abort_signal INT 130' INT
+trap 'child_abort_signal HUP 129' HUP
 
 run_chatgpt_send() {
   local max_slots="\${CHATGPT_SEND_MAX_CDP_SLOTS:-2}"
@@ -894,11 +1141,11 @@ fi
 
 if [[ -n '${MODEL}' ]]; then
   flow_ok "read"
-  '${CODEX_BIN}' exec --full-auto \${extra_git_arg} -m '${MODEL}' -C '${PROJECT_PATH}' -o '${last_file}' - < '${prompt_file}' 2>&1 | tee -a '${log_file}'
+  '${CODEX_BIN}' exec --ephemeral --full-auto -s '${CHILD_SANDBOX_MODE}' \${extra_git_arg} -m '${MODEL}' -C '${PROJECT_PATH}' -o '${last_file}' - < '${prompt_file}' 2>&1 | tee -a '${log_file}'
   st=\${PIPESTATUS[0]}
 else
   flow_ok "read"
-  '${CODEX_BIN}' exec --full-auto \${extra_git_arg} -C '${PROJECT_PATH}' -o '${last_file}' - < '${prompt_file}' 2>&1 | tee -a '${log_file}'
+  '${CODEX_BIN}' exec --ephemeral --full-auto -s '${CHILD_SANDBOX_MODE}' \${extra_git_arg} -C '${PROJECT_PATH}' -o '${last_file}' - < '${prompt_file}' 2>&1 | tee -a '${log_file}'
   st=\${PIPESTATUS[0]}
 fi
 set -e
@@ -908,11 +1155,64 @@ fi
 
 # Enforce browser policy from child final message/logs.
 browser_line=""
-if [[ -f '${last_file}' ]]; then
-  browser_line="\$(grep -Eo 'CHILD_BROWSER_USED:.*' '${last_file}' | tail -n 1 || true)"
+browser_value=""
+browser_source="none"
+files_touched_line=""
+files_touched_value=""
+files_touched_source="none"
+child_overlap_value=""
+child_overlap_source="none"
+child_checks_value=""
+child_checks_source="none"
+child_result_value=""
+child_result_source="none"
+extract_child_report_field "CHILD_BROWSER_USED" browser_value browser_source
+extract_child_report_field "CHILD_FILES_TOUCHED" files_touched_value files_touched_source
+extract_child_report_field "CHILD_OVERLAP" child_overlap_value child_overlap_source
+extract_child_report_field "CHILD_CHECKS" child_checks_value child_checks_source
+extract_child_report_field "CHILD_RESULT" child_result_value child_result_source
+if [[ "\${browser_source}" != "none" ]]; then
+  browser_line="CHILD_BROWSER_USED: \${browser_value}"
 fi
-if [[ -z "\${browser_line:-}" ]] && [[ -f '${log_file}' ]]; then
-  browser_line="\$(grep -Eo 'CHILD_BROWSER_USED:.*' '${log_file}' | tail -n 1 || true)"
+if [[ "\${files_touched_source}" != "none" ]]; then
+  files_touched_line="CHILD_FILES_TOUCHED: \${files_touched_value}"
+fi
+files_touched_value="\$(normalize_none_sentinel "\${files_touched_value}")"
+files_touched_norm="\${files_touched_value,,}"
+CHILD_FILES_TOUCHED_VALUE="\${files_touched_value}"
+CHILD_FILES_TOUCHED_SOURCE="\${files_touched_source}"
+CHILD_OVERLAP_VALUE="\${child_overlap_value}"
+CHILD_OVERLAP_SOURCE="\${child_overlap_source}"
+CHILD_CHECKS_VALUE="\${child_checks_value}"
+CHILD_CHECKS_SOURCE="\${child_checks_source}"
+CHILD_RESULT_VALUE="\${child_result_value}"
+CHILD_RESULT_SOURCE="\${child_result_source}"
+missing_fields=()
+if [[ "\${files_touched_source}" == "none" ]]; then
+  missing_fields+=("CHILD_FILES_TOUCHED")
+fi
+if [[ -z "\${files_touched_value//[[:space:]]/}" ]]; then
+  missing_fields+=("CHILD_FILES_TOUCHED")
+fi
+if [[ "\${child_overlap_source}" == "none" ]]; then
+  missing_fields+=("CHILD_OVERLAP")
+fi
+if [[ -z "\${child_overlap_value//[[:space:]]/}" ]]; then
+  missing_fields+=("CHILD_OVERLAP")
+fi
+if [[ "\${child_checks_source}" == "none" ]]; then
+  missing_fields+=("CHILD_CHECKS")
+fi
+if [[ -z "\${child_checks_value//[[:space:]]/}" ]]; then
+  missing_fields+=("CHILD_CHECKS")
+fi
+if (( \${#missing_fields[@]} > 0 )); then
+  mapfile -t missing_fields < <(printf '%s\n' "\${missing_fields[@]}" | awk '!seen[\$0]++')
+  CHILD_REPORT_MISSING_FIELDS="\$(IFS=,; echo "\${missing_fields[*]}")"
+  echo "[child] child_report_fields_missing=\${CHILD_REPORT_MISSING_FIELDS}" >> '${log_file}'
+else
+  CHILD_REPORT_MISSING_FIELDS=""
+  echo "[child] child_report_fields_complete=1 files_touched_source=\${files_touched_source} overlap_source=\${child_overlap_source} checks_source=\${child_checks_source}" >> '${log_file}'
 fi
 prompt_cmd_count="\$(grep -Ec 'chatgpt_send[^[:cntrl:]]*--prompt' '${log_file}' || true)"
 chat_url_line="\$(grep -Eo 'specialist_chat_url=https://chatgpt\\.com/c/[A-Za-z0-9-]+' '${log_file}' | tail -n 1 || true)"
@@ -921,8 +1221,11 @@ if [[ "\${browser_line}" =~ EVIDENCE:[[:space:]]*https://chatgpt\.com/c/ ]]; the
   has_browser_evidence=1
 fi
 policy_fail_code=0
+detect_usage_limit_failure "\${st}" || true
 
-if [[ '${BROWSER_POLICY}' == 'required' ]]; then
+if [[ "\${USAGE_LIMIT_DETECTED}" == "1" ]]; then
+  echo "[child] browser_policy_check=skipped reason=usage_limit" >> '${log_file}'
+elif [[ '${BROWSER_POLICY}' == 'required' ]]; then
   # Do not fail solely because early URL sync did not return /c/... .
   # If child later proves real browser usage with chat evidence, policy is satisfied.
   if [[ '${INIT_SPECIALIST_CHAT}' == '1' ]] && [[ -z "\${chat_url_line}" ]] && [[ "\${has_browser_evidence}" == "0" ]] && [[ "\${prompt_cmd_count}" == "0" ]]; then
@@ -962,6 +1265,53 @@ if [[ "\${policy_fail_code}" != "0" ]]; then
   st="\${policy_fail_code}"
 fi
 
+read_only_fail_code=0
+if [[ "\${USAGE_LIMIT_DETECTED}" == "1" ]]; then
+  READ_ONLY_POLICY_VIOLATION=0
+  if [[ '${CHILD_SANDBOX_MODE}' == 'read-only' ]]; then
+    READ_ONLY_POLICY_NOTE="skipped_usage_limit"
+    echo "[child] read_only_policy_check=skipped reason=usage_limit" >> '${log_file}'
+  else
+    READ_ONLY_POLICY_NOTE="not_applicable"
+  fi
+elif [[ '${CHILD_SANDBOX_MODE}' == 'read-only' ]]; then
+  READ_ONLY_POLICY_NOTE="passed"
+  if [[ -z "\${files_touched_norm:-}" ]]; then
+    READ_ONLY_POLICY_VIOLATION=0
+    READ_ONLY_POLICY_NOTE="pending_report"
+    echo "[child] read_only_policy_check=deferred reason=files_touched_missing" >> '${log_file}'
+  elif [[ "\${files_touched_norm}" != "none" ]]; then
+    read_only_fail_code=47
+    READ_ONLY_POLICY_VIOLATION=1
+    READ_ONLY_POLICY_NOTE="failed"
+    STATUS="E_CHILD_READ_ONLY_VIOLATION"
+    echo "[child] read_only_policy_check=failed code=\${read_only_fail_code} files_touched=\${files_touched_value} line=\${files_touched_line:-none}" >> '${log_file}'
+    if [[ "\${policy_fail_code}" == "0" ]]; then
+      st="\${read_only_fail_code}"
+    fi
+  else
+    READ_ONLY_POLICY_VIOLATION=0
+    echo "[child] read_only_policy_check=passed files_touched=\${files_touched_value}" >> '${log_file}'
+  fi
+else
+  READ_ONLY_POLICY_VIOLATION=0
+  READ_ONLY_POLICY_NOTE="not_applicable"
+fi
+
+report_fail_code=0
+if [[ "\${USAGE_LIMIT_DETECTED}" == "1" ]]; then
+  if [[ -n "\${CHILD_REPORT_MISSING_FIELDS:-}" ]]; then
+    echo "[child] report_completeness_check=skipped reason=usage_limit missing=\${CHILD_REPORT_MISSING_FIELDS}" >> '${log_file}'
+  fi
+elif [[ -n "\${CHILD_REPORT_MISSING_FIELDS:-}" ]]; then
+  report_fail_code=48
+  STATUS="E_CHILD_REPORT_INCOMPLETE"
+  echo "[child] report_completeness_check=failed code=\${report_fail_code} missing=\${CHILD_REPORT_MISSING_FIELDS}" >> '${log_file}'
+  if [[ "\${policy_fail_code}" == "0" ]] && [[ "\${read_only_fail_code}" == "0" ]] && [[ "\${st}" == "0" ]]; then
+    st="\${report_fail_code}"
+  fi
+fi
+
 # Mark common transient infra failures explicitly in child logs.
 if [[ -f '${log_file}' ]] && grep -q 'Timed out waiting for assistant response activity' '${log_file}'; then
   if [[ "\${STATUS}" == "UNKNOWN" ]]; then
@@ -985,10 +1335,13 @@ fi
 # a valid final CHILD_RESULT. Keep successful handoffs stable for coordinator.
 if [[ "\${st}" != "0" ]] \
   && [[ "\${policy_fail_code}" == "0" ]] \
+  && [[ "\${read_only_fail_code}" == "0" ]] \
+  && [[ "\${report_fail_code}" == "0" ]] \
   && [[ "\${st}" != "70" ]] \
+  && [[ "\${st}" != "47" ]] \
+  && [[ "\${st}" != "48" ]] \
   && [[ "\${st}" != "41" ]] && [[ "\${st}" != "42" ]] && [[ "\${st}" != "43" ]] && [[ "\${st}" != "44" ]] && [[ "\${st}" != "45" ]] \
-  && [[ -f '${last_file}' ]] \
-  && grep -q '^CHILD_RESULT:' '${last_file}'; then
+  && [[ -n "\${child_result_value//[[:space:]]/}" ]]; then
   echo "[child] normalized_exit=0 reason=child_result_present original_exit=\${st}" >> '${log_file}'
   st=0
 fi
@@ -1116,6 +1469,72 @@ PY
   fi
 }
 
+short_wait_tail() {
+  local text="${1:-}"
+  text="$(printf '%s' "$text" | tr '\r' ' ' | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+  printf '%s' "$text" | cut -c1-200
+}
+
+read_monitor_status_snapshot() {
+  local path="${1:-}"
+  [[ -n "$path" ]] || return 1
+  [[ -f "$path" ]] || return 1
+  python3 - "$path" <<'PY'
+import json
+import sys
+
+try:
+    obj = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+
+def norm(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value).replace("\t", " ").replace("\n", " ")
+
+fields = [
+    norm(obj.get("write_seq")),
+    norm(obj.get("state")),
+    norm(obj.get("event")),
+    norm(obj.get("reason")),
+    norm(obj.get("alive")),
+    norm(obj.get("pid")),
+    norm(obj.get("exit_code")),
+    norm(obj.get("result_status")),
+    norm(obj.get("result_exit")),
+    norm(obj.get("status_tail")),
+    norm(obj.get("last_tail")),
+    norm(obj.get("updated_at_epoch")),
+]
+print("\x1f".join(fields))
+PY
+}
+
+emit_wait_progress_snapshot() {
+  local wait_state="${1:-}"
+  local wait_event="${2:-}"
+  local wait_reason="${3:-}"
+  local wait_alive="${4:-}"
+  local wait_pid="${5:-}"
+  local wait_exit="${6:-}"
+  local wait_result_status="${7:-}"
+  local wait_result_exit="${8:-}"
+  local wait_status_tail="${9:-}"
+  local wait_last_tail="${10:-}"
+  printf 'WAIT_PROGRESS state=%s event=%s reason=%s alive=%s pid=%s exit=%s result_status=%s result_exit=%s\n' \
+    "${wait_state:-unknown}" "${wait_event:-poll}" "${wait_reason:-none}" "${wait_alive:-0}" \
+    "${wait_pid:-none}" "${wait_exit:-none}" "${wait_result_status:-none}" "${wait_result_exit:-none}" >&2
+  if [[ -n "${wait_status_tail:-}" ]]; then
+    printf 'WAIT_STATUS_TAIL=%s\n' "$(short_wait_tail "$wait_status_tail")" >&2
+  fi
+  if [[ -n "${wait_last_tail:-}" ]]; then
+    printf 'WAIT_LAST_TAIL=%s\n' "$(short_wait_tail "$wait_last_tail")" >&2
+  fi
+}
+
 launcher_mode="$(resolve_launcher)"
 if [[ "$launcher_mode" == "window" ]]; then
   if command -v gnome-terminal >/dev/null 2>&1; then
@@ -1127,7 +1546,11 @@ if [[ "$launcher_mode" == "window" ]]; then
     exit 2
   fi
 else
-  nohup "$runner_file" >/dev/null 2>&1 &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f "$runner_file" >/dev/null 2>&1 < /dev/null || nohup "$runner_file" >/dev/null 2>&1 &
+  else
+    nohup "$runner_file" >/dev/null 2>&1 &
+  fi
 fi
 
 append_fleet_registry
@@ -1135,7 +1558,8 @@ append_fleet_registry
 auto_monitor_active=0
 monitor_log_file="$RUN_DIR/${run_id}.monitor.log"
 monitor_pid_file="$RUN_DIR/${run_id}.monitor.pid"
-if (( WAIT_MODE == 0 )) && [[ "$AUTO_MONITOR" == "1" ]]; then
+monitor_status_json_file="$RUN_DIR/${run_id}.monitor.status.json"
+if [[ "$AUTO_MONITOR" == "1" ]]; then
   if [[ -x "$MONITOR_SCRIPT" ]]; then
     monitor_cmd=(
       "$MONITOR_SCRIPT"
@@ -1147,6 +1571,7 @@ if (( WAIT_MODE == 0 )) && [[ "$AUTO_MONITOR" == "1" ]]; then
       --timeout-sec "$AUTO_MONITOR_TIMEOUT_SEC"
       --pid-file "$monitor_pid_file"
       --monitor-log "$monitor_log_file"
+      --status-json "$monitor_status_json_file"
     )
     if [[ "$AUTO_MONITOR_STDOUT" == "1" ]]; then
       monitor_cmd+=(--stdout)
@@ -1174,6 +1599,7 @@ if (( WAIT_MODE == 0 )) && [[ "$AUTO_MONITOR" == "1" ]]; then
   else
     monitor_log_file=""
     monitor_pid_file=""
+    monitor_status_json_file=""
     echo "W_AUTO_MONITOR_DISABLED reason=monitor_script_missing path=${MONITOR_SCRIPT}" >&2
   fi
 fi
@@ -1185,6 +1611,7 @@ echo "LAUNCHER=${launcher_mode}"
 echo "BROWSER_MODE=${BROWSER_MODE}"
 echo "BROWSER_POLICY=${BROWSER_POLICY}"
 echo "OPEN_BROWSER_EFFECTIVE=${OPEN_BROWSER}"
+echo "CHILD_SANDBOX_MODE=${CHILD_SANDBOX_MODE}"
 echo "INIT_SPECIALIST_CHAT=${INIT_SPECIALIST_CHAT}"
 echo "AGENT_ID=${AGENT_ID:-}"
 echo "AGENT_NAME=${AGENT_NAME:-}"
@@ -1209,35 +1636,220 @@ echo "CHILD_CHATGPT_SEND_LOG_DIR=${CHATGPT_SEND_CHILD_LOG_DIR}"
 echo "AUTO_MONITOR=${auto_monitor_active}"
 echo "MONITOR_LOG_FILE=${monitor_log_file:-none}"
 echo "MONITOR_PID_FILE=${monitor_pid_file:-none}"
+echo "MONITOR_STATUS_JSON_FILE=${monitor_status_json_file:-none}"
 
 if (( WAIT_MODE == 1 )); then
   deadline=$(( $(date +%s) + TIMEOUT_SEC ))
+  wait_last_snapshot_key=""
+  orphaned_since=0
+  orphaned_state=""
   while [[ ! -f "$exit_file" ]]; do
-    if (( $(date +%s) >= deadline )); then
+    now_epoch="$(date +%s)"
+    wait_snapshot=""
+    wait_seq=""
+    wait_state=""
+    wait_event=""
+    wait_reason=""
+    wait_alive=""
+    wait_pid=""
+    wait_exit=""
+    wait_result_status=""
+    wait_result_exit=""
+    wait_status_tail=""
+    wait_last_tail=""
+    if [[ -n "${monitor_status_json_file:-}" ]] && [[ -f "$monitor_status_json_file" ]]; then
+      wait_snapshot="$(read_monitor_status_snapshot "$monitor_status_json_file" || true)"
+    fi
+    if [[ -n "${wait_snapshot:-}" ]]; then
+      IFS=$'\x1f' read -r wait_seq wait_state wait_event wait_reason wait_alive wait_pid wait_exit wait_result_status wait_result_exit wait_status_tail wait_last_tail _wait_updated_epoch <<<"$wait_snapshot"
+      wait_snapshot_key="${wait_state}|${wait_event}|${wait_reason}|${wait_alive}|${wait_pid}|${wait_exit}|${wait_result_status}|${wait_result_exit}|${wait_status_tail}|${wait_last_tail}"
+      if [[ "$wait_snapshot_key" != "$wait_last_snapshot_key" ]]; then
+        emit_wait_progress_snapshot \
+          "$wait_state" "$wait_event" "$wait_reason" "$wait_alive" "$wait_pid" \
+          "$wait_exit" "$wait_result_status" "$wait_result_exit" "$wait_status_tail" "$wait_last_tail"
+        wait_last_snapshot_key="$wait_snapshot_key"
+      fi
+    fi
+
+    pid_value=""
+    pid_alive=0
+    if [[ -f "$pid_file" ]]; then
+      pid_value="$(tr -d '[:space:]' <"$pid_file" 2>/dev/null || true)"
+      if [[ -n "${pid_value:-}" ]] && kill -0 "$pid_value" >/dev/null 2>&1; then
+        pid_alive=1
+      fi
+    fi
+
+    orphaned_now=0
+    orphaned_label=""
+    if [[ "${wait_state:-}" == "orphaned" ]]; then
+      orphaned_now=1
+      orphaned_label="monitor_orphaned"
+    elif [[ -n "${pid_value:-}" ]] && [[ "$pid_alive" == "0" ]]; then
+      orphaned_now=1
+      orphaned_label="pid_dead_exit_missing"
+    fi
+    if [[ "$orphaned_now" == "1" ]]; then
+      if (( orphaned_since == 0 )) || [[ "$orphaned_state" != "$orphaned_label" ]]; then
+        orphaned_since=$now_epoch
+        orphaned_state="$orphaned_label"
+      elif (( now_epoch - orphaned_since >= 3 )); then
+        echo "Error: child runner is not alive and exit file is still missing." >&2
+        echo "CHILD_STATUS=71"
+        echo "CHILD_STATUS_NOTE=orphaned_exit_missing"
+        echo "CHILD_WAIT_STATE=${wait_state:-orphaned}"
+        echo "CHILD_WAIT_REASON=${wait_reason:-$orphaned_label}"
+        exit 71
+      fi
+    else
+      orphaned_since=0
+      orphaned_state=""
+    fi
+
+    if (( now_epoch >= deadline )); then
+      if [[ -n "${wait_snapshot:-}" ]]; then
+        emit_wait_progress_snapshot \
+          "$wait_state" "$wait_event" "$wait_reason" "$wait_alive" "$wait_pid" \
+          "$wait_exit" "$wait_result_status" "$wait_result_exit" "$wait_status_tail" "$wait_last_tail"
+      fi
       echo "Error: wait timeout (${TIMEOUT_SEC}s) exceeded." >&2
+      echo "CHILD_STATUS=124"
+      echo "CHILD_STATUS_NOTE=wait_timeout"
+      echo "CHILD_WAIT_STATE=${wait_state:-unknown}"
+      echo "CHILD_WAIT_REASON=${wait_reason:-deadline_reached}"
       exit 124
     fi
     sleep 1
   done
   st="$(cat "$exit_file" | tr -d '[:space:]')"
   result=""
+  result_line=""
+  files_touched_out=""
+  overlap_out=""
+  checks_out=""
+  missing_fields_out=""
+  result_status_out=""
+  result_exit_out=""
+  result_source_out=""
+  explicit_result_captured=0
   if [[ -f "$last_file" ]]; then
-    result="$(grep -E '^CHILD_RESULT:' "$last_file" | tail -n 1 || true)"
+    result_line="$(grep -E '^CHILD_RESULT:[[:space:]]*.*$' "$last_file" | tail -n 1 || true)"
+    if [[ -n "${result_line:-}" ]]; then
+      explicit_result_captured=1
+      result="$(printf '%s' "${result_line#CHILD_RESULT:}" | sed 's/^[[:space:]]*//')"
+    fi
     if [[ -z "${result:-}" ]]; then
       result="$(tail -n 1 "$last_file" || true)"
     fi
   fi
+  if [[ -z "${result:-}" ]] && [[ -f "$log_file" ]]; then
+    result_line="$(grep -E '^CHILD_RESULT:[[:space:]]*.*$' "$log_file" | tail -n 1 || true)"
+    if [[ -n "${result_line:-}" ]]; then
+      result="$(printf '%s' "${result_line#CHILD_RESULT:}" | sed 's/^[[:space:]]*//')"
+    fi
+  fi
+  if [[ -f "$child_result_file" ]]; then
+    mapfile -t parsed_report_fields < <(python3 - "$child_result_file" <<'PY'
+import json
+import sys
+try:
+    obj = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+status = obj.get("status")
+exit_code = obj.get("exit_code")
+print("" if status is None else str(status).strip())
+print("" if exit_code is None else str(exit_code).strip())
+for key in ("child_files_touched", "child_overlap", "child_checks"):
+    value = obj.get(key)
+    if value is None:
+        print("")
+    else:
+        print(str(value).strip())
+result_value = obj.get("child_result")
+print("" if result_value is None else str(result_value).strip())
+result_source = obj.get("child_result_source")
+print("" if result_source is None else str(result_source).strip())
+raw_missing = obj.get("child_report_missing_fields", [])
+if isinstance(raw_missing, list):
+    print(",".join(str(x).strip() for x in raw_missing if str(x).strip()))
+else:
+    print(str(raw_missing or "").strip())
+PY
+)
+    result_status_out="${parsed_report_fields[0]:-}"
+    result_exit_out="${parsed_report_fields[1]:-}"
+    files_touched_out="${parsed_report_fields[2]:-}"
+    overlap_out="${parsed_report_fields[3]:-}"
+    checks_out="${parsed_report_fields[4]:-}"
+    if [[ -n "${parsed_report_fields[5]:-}" ]]; then
+      result="${parsed_report_fields[5]}"
+    fi
+    result_source_out="${parsed_report_fields[6]:-}"
+    missing_fields_out="${parsed_report_fields[7]:-}"
+    if [[ -n "${result_source_out:-}" ]] && [[ "${result_source_out}" != "none" ]] && [[ -n "${result//[[:space:]]/}" ]]; then
+      explicit_result_captured=1
+    fi
+  fi
+  if [[ -z "${files_touched_out:-}" ]] && [[ -f "$last_file" ]]; then
+    files_touched_out="$(grep -E '^CHILD_FILES_TOUCHED:[[:space:]]*.*$' "$last_file" | tail -n 1 | sed 's/^CHILD_FILES_TOUCHED:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${files_touched_out:-}" ]] && [[ -f "$log_file" ]]; then
+    files_touched_out="$(grep -E '^CHILD_FILES_TOUCHED:[[:space:]]*.*$' "$log_file" | tail -n 1 | sed 's/^CHILD_FILES_TOUCHED:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${overlap_out:-}" ]] && [[ -f "$last_file" ]]; then
+    overlap_out="$(grep -E '^CHILD_OVERLAP:[[:space:]]*.*$' "$last_file" | tail -n 1 | sed 's/^CHILD_OVERLAP:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${overlap_out:-}" ]] && [[ -f "$log_file" ]]; then
+    overlap_out="$(grep -E '^CHILD_OVERLAP:[[:space:]]*.*$' "$log_file" | tail -n 1 | sed 's/^CHILD_OVERLAP:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${checks_out:-}" ]] && [[ -f "$last_file" ]]; then
+    checks_out="$(grep -E '^CHILD_CHECKS:[[:space:]]*.*$' "$last_file" | tail -n 1 | sed 's/^CHILD_CHECKS:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${checks_out:-}" ]] && [[ -f "$log_file" ]]; then
+    checks_out="$(grep -E '^CHILD_CHECKS:[[:space:]]*.*$' "$log_file" | tail -n 1 | sed 's/^CHILD_CHECKS:[[:space:]]*//' || true)"
+  fi
+  if [[ -z "${missing_fields_out:-}" ]] && [[ -f "$last_file" ]]; then
+    missing_fields_out="$(grep -E '^\[child\] child_report_fields_missing=' "$last_file" | tail -n 1 | sed 's/^\[child\] child_report_fields_missing=//' || true)"
+  fi
+  if [[ -z "${missing_fields_out:-}" ]] && [[ -f "$log_file" ]]; then
+    missing_fields_out="$(grep -E '^\[child\] child_report_fields_missing=' "$log_file" | tail -n 1 | sed 's/^\[child\] child_report_fields_missing=//' || true)"
+  fi
+  missing_fields_out="$(printf '%s' "${missing_fields_out:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   echo "CHILD_STATUS=${st:-unknown}"
+  echo "CHILD_RESULT_STATUS=${result_status_out:-unknown}"
+  echo "CHILD_RESULT_EXIT=${result_exit_out:-unknown}"
+  echo "CHILD_FILES_TOUCHED=${files_touched_out:-unknown}"
+  echo "CHILD_OVERLAP=${overlap_out:-unknown}"
+  echo "CHILD_CHECKS=${checks_out:-unknown}"
+  echo "CHILD_REPORT_MISSING_FIELDS=${missing_fields_out:-none}"
   echo "CHILD_RESULT=${result}"
+  if [[ "${st:-1}" == "0" ]] && [[ -n "${missing_fields_out:-}" ]]; then
+    echo "CHILD_STATUS_NOTE=report_incomplete"
+    exit 48
+  fi
   if [[ "${st:-1}" != "0" ]]; then
     # Browser policy failures are strict and must fail the launch.
     if [[ "${st:-1}" == "41" || "${st:-1}" == "42" || "${st:-1}" == "43" || "${st:-1}" == "44" || "${st:-1}" == "45" ]]; then
       echo "CHILD_STATUS_NOTE=browser_policy_failed"
       exit "${st:-1}"
     fi
+    # Read-only mode failures are strict and must fail the launch.
+    if [[ "${st:-1}" == "47" ]]; then
+      echo "CHILD_STATUS_NOTE=read_only_policy_failed"
+      exit "${st:-1}"
+    fi
+    if [[ "${st:-1}" == "48" ]]; then
+      echo "CHILD_STATUS_NOTE=report_incomplete"
+      exit "${st:-1}"
+    fi
+    if [[ "${result_status_out:-}" == "E_CHILD_USAGE_LIMIT" ]]; then
+      echo "CHILD_STATUS_NOTE=usage_limit"
+      exit "${st:-1}"
+    fi
     # Codex may occasionally finish with non-zero due local recorder/shutdown issues
     # while still producing a valid final message. In that case, keep it usable.
-    if [[ -n "${result:-}" ]]; then
+    if [[ "${explicit_result_captured:-0}" == "1" ]] && [[ -z "${missing_fields_out:-}" ]]; then
       echo "CHILD_STATUS_NOTE=non_zero_exit_but_result_captured"
       exit 0
     fi
